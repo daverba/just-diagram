@@ -4,14 +4,14 @@ import type { Pt, Rect, Side } from './types'
 /** One end of a connector. Without `rect` and `side` it is loose, e.g. following the mouse. */
 export interface End { p: Pt; rect?: Rect; side?: Side }
 
-const MARGIN = 24
-const BEND_COST = 50
+export const MARGIN = 24
+export const BEND_COST = 50
 const STRAIGHT_TOLERANCE = 4
 const RADIUS = 10
 
 // Directions: 0 right, 1 down, 2 left, 3 up. Opposite is d ^ 2.
-const DIRS: Pt[] = [{ x: 1, y: 0 }, { x: 0, y: 1 }, { x: -1, y: 0 }, { x: 0, y: -1 }]
-const DIR_OF: Record<Side, number> = { right: 0, bottom: 1, left: 2, top: 3 }
+export const DIRS: Pt[] = [{ x: 1, y: 0 }, { x: 0, y: 1 }, { x: -1, y: 0 }, { x: 0, y: -1 }]
+export const DIR_OF: Record<Side, number> = { right: 0, bottom: 1, left: 2, top: 3 }
 
 const rectOf = (e: End): Rect => e.rect ?? { x: e.p.x, y: e.p.y, w: 0, h: 0 }
 
@@ -95,7 +95,7 @@ function search(from: Pt, startDir: number, to: Pt, endDir: number | null, a: Re
   return pts
 }
 
-function simplify(pts: Pt[]): Pt[] {
+export function simplify(pts: Pt[]): Pt[] {
   const out: Pt[] = []
   for (const p of pts) {
     const a = out[out.length - 2], b = out[out.length - 1]

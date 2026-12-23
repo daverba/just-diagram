@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 import { INK, isHex, outlineFor, PALETTE, textOn } from './model/color'
+import { skipStep } from './model/examples'
 import { scene } from './model/scene'
 import { intersects } from './model/geometry'
 import { setMeasurer } from './model/text'
@@ -254,10 +255,38 @@ describe('saved data', () => {
 })
 
 it('describes the result of untangling', () => {
-  expect([[0, 0], [2, 0], [3, 2], [1, 1]].map(([b, a]) => st.untangleMessage(b, a)).map(t => [t.kind, t.text])).toEqual([
+  expect([[0, 0, 0], [0, 0, 1], [2, 0, 2], [3, 2, 1], [1, 1, 0]].map(([b, a, n]) => st.untangleMessage(b, a, n)).map(t => [t.kind, t.text])).toEqual([
     ['info', 'All connectors are already clear.'],
+    ['success', '1 connector took a simpler path.'],
     ['success', '2 connectors untangled.'],
     ['warning', '1 connector untangled, 2 still tangled.'],
-    ['error', '1 connector still tangled. Nothing was moved.'],
+    ['error', '1 connector still tangled. There is no clear way around.'],
   ])
+})
+
+describe('untangled paths', () => {
+  const line = () => st.useStore.getState().doc.connectors[2]
+  const untangled = async () => {
+    st.useStore.setState({ doc: skipStep(), past: [], future: [], selection: [] })
+    await st.untangleDiagram()
+  }
+  it('are one undo step, move no shapes, and survive saving', async () => {
+    await untangled()
+    const { doc, past, toast } = st.useStore.getState()
+    expect(line().path!.length).toBeGreaterThan(3)
+    expect(doc.shapes).toEqual(skipStep().shapes)
+    expect([past.length, toast?.kind]).toEqual([1, 'success'])
+    expect(st.parseDoc(JSON.stringify(doc))!.connectors).toEqual(doc.connectors)
+    st.undo()
+    expect(line().path).toBeUndefined()
+  })
+  it('are dropped when an end is attached elsewhere, or when saved ones are broken', async () => {
+    await untangled()
+    const raw = { ...st.useStore.getState().doc, connectors: [{ ...line(), path: [{ x: 1 }, null] }] }
+    expect(st.parseDoc(JSON.stringify(raw))!.connectors.map(c => c.path)).toEqual([undefined])
+    st.setMode({ type: 'connecting', fixed: line().from, edit: { id: line().id, end: 'to' }, at: { x: 0, y: 0 }, target: null })
+    st.dropConnector({ x: 900, y: 500 })
+    st.leaveLoose()
+    expect(line().path).toBeUndefined()
+  })
 })

@@ -1,7 +1,9 @@
 import { beforeAll, describe, expect, it } from 'vitest'
+import { requestFlow, skipStep } from './examples'
 import { intersects } from './geometry'
+import { connectorPoints, finder } from './scene'
 import { setMeasurer } from './text'
-import { DEFAULT_SIZE, KINDS, SHAPE_STYLE, SIDES, type Connector, type Doc, type Shape, type ShapeKind, type Side } from './types'
+import { DEFAULT_SIZE, KINDS, SHAPE_STYLE, SIDES, type Connector, type Doc, type Pt, type Shape, type ShapeKind, type Side } from './types'
 import { countTangled, untangle } from './untangle'
 
 beforeAll(() => setMeasurer(s => s.length * 0.5))
@@ -11,8 +13,15 @@ const S = (id: string, x: number, y: number, kind: ShapeKind = 'rect', w = DEFAU
   ({ id, kind, x, y, w, h, baseW: w, baseH: h, ...T })
 const C = (from: string, fs: Side, to: string, ts: Side, text = ''): Connector =>
   ({ id: `${from}${fs}${to}${ts}`, from: { shape: from, side: fs }, to: { shape: to, side: ts }, heads: 'end', ...T, text })
-const apply = (d: Doc, moves: Map<string, { x: number; y: number }>): Doc =>
-  ({ ...d, shapes: d.shapes.map(s => ({ ...s, ...moves.get(s.id) })) })
+const apply = (d: Doc, paths: Map<string, Pt[] | null>): Doc =>
+  ({ ...d, connectors: d.connectors.map(c => paths.has(c.id) ? { ...c, path: paths.get(c.id) ?? undefined } : c) })
+/** Untangles and checks that the promised result is what gets drawn. */
+const run = (d: Doc, chosen?: Set<string>) => {
+  const r = untangle(d, chosen), next = apply(d, r.paths)
+  if (!chosen) expect([countTangled(d), countTangled(next)]).toEqual([r.before, r.after])
+  for (const pts of r.paths.values()) pts?.slice(1).forEach((p, i) => expect(Math.min(Math.abs(p.x - pts[i].x), Math.abs(p.y - pts[i].y))).toBeLessThan(0.01))
+  return { ...r, next }
+}
 
 describe('what counts as tangled', () => {
   it('allows a shared start and a shared end', () => {
@@ -37,56 +46,81 @@ describe('what counts as tangled', () => {
 })
 
 describe('untangle', () => {
-  it("solves the example: Block 3 lines up with Start, nothing else moves", () => {
-    const doc: Doc = {
+  it('goes around a step in a row, joining its line behind it', () => {
+    const r = run(skipStep())
+    expect([r.before, r.after]).toEqual([1, 0])
+    expect([...r.paths.keys()]).toEqual(['ask bottom > next left'])
+    const pts = r.paths.get('ask bottom > next left')!
+    expect(Math.max(...pts.map(p => p.y))).toBeGreaterThan(121 + 40 + 20)
+  })
+  it('clears a flow with loops back', () => {
+    const r = run(requestFlow())
+    expect([r.before, r.after]).toEqual([4, 0])
+    expect(r.paths.size).toBe(2)
+  })
+  it('separates lines that fan out from one start', () => {
+    const r = run({
       shapes: [S('start', 82, 261, 'ellipse', 103, 103), S('1', 352, 38), S('2', 576, 102), S('3', 433, 196)],
       connectors: ['1', '2', '3'].map(b => C('start', 'right', b, 'left')),
-    }
-    const r = untangle(doc)
+    })
     expect([r.before, r.after]).toEqual([2, 0])
-    expect([...r.moves.keys()]).toEqual(['3'])
-    expect(r.moves.get('3')).toEqual({ x: 433, y: 272.5 })
   })
-  // Block 1 blocks the way, as drawn, and after an earlier version left it touching the line.
-  it.each([[11.5, 143], [11.5, 11.5], [51.5, 11.5], [51.5, 143]])('moves only Block 1, well below the line (from y %d, Block 3 at %d)', (y1, y3) => {
-    const doc: Doc = {
+  it.each([[11.5, 143], [11.5, 11.5], [51.5, 11.5], [51.5, 143]])('goes around Block 1 (at y %d, Block 3 at %d)', (y1, y3) => {
+    const r = run({
       shapes: [S('start', 0, 0, 'ellipse', 103, 103), S('1', 368, y1), S('2', 936, -64), S('3', 1249, y3)],
       connectors: ['1', '2', '3'].map(b => C('start', 'right', b, 'left')),
-    }
-    const r = untangle(doc)
+    })
     expect(r.before).toBeGreaterThan(0)
     expect(r.after).toBe(0)
-    expect([...r.moves.keys()]).toEqual(['1'])
-    expect(r.moves.get('1')!.x).toBe(368)
-    expect(r.moves.get('1')!.y - 51.5).toBeGreaterThanOrEqual(39)
   })
-  it('moves shapes off a connector with a loose end', () => {
+  it('leads connectors with loose ends around shapes', () => {
     const line = { ...C('a', 'right', 'a', 'left'), to: { x: 700, y: 40 } }
-    const r = untangle({ shapes: [S('a', 0, 0), S('m', 300, 0), S('b', 300, 300)], connectors: [line, C('m', 'bottom', 'b', 'top')] })
-    expect([r.before, r.after]).toEqual([1, 0])
-    const free = { ...line, from: { x: 0, y: 40 } }
-    expect(untangle({ shapes: [S('m', 300, 0)], connectors: [free] })).toMatchObject({ before: 1, after: 0 })
+    expect(run({ shapes: [S('a', 0, 0), S('m', 300, 0), S('b', 300, 300)], connectors: [line, C('m', 'bottom', 'b', 'top')] })).toMatchObject({ before: 1, after: 0 })
+    expect(run({ shapes: [S('m', 300, 0)], connectors: [{ ...line, from: { x: 0, y: 40 } }] })).toMatchObject({ before: 1, after: 0 })
   })
-  it('leaves a clean diagram alone', () => {
-    expect(untangle({ shapes: [S('a', 0, 0), S('b', 300, 0)], connectors: [C('a', 'right', 'b', 'left')] })).toEqual({ moves: new Map(), before: 0, after: 0 })
+  it('leaves a clean diagram alone, also after untangling', () => {
+    expect(untangle({ shapes: [S('a', 0, 0), S('b', 300, 0)], connectors: [C('a', 'right', 'b', 'left')] })).toEqual({ paths: new Map(), before: 0, after: 0 })
     expect(untangle({ shapes: [], connectors: [] }).before).toBe(0)
+    expect(untangle(run(requestFlow()).next)).toEqual({ paths: new Map(), before: 0, after: 0 })
   })
-  it('swaps two crossed targets', () => {
-    const doc: Doc = { shapes: [S('a', 0, 0), S('b', 0, 200), S('c', 300, 0), S('d', 300, 200)], connectors: [C('a', 'right', 'd', 'left'), C('b', 'right', 'c', 'left')] }
-    const r = untangle(doc)
-    expect(r.after).toBe(0)
-    expect(countTangled(apply(doc, r.moves))).toBe(0)
+  it('goes back to a simple line once nothing is in the way', () => {
+    const { next } = run(skipStep())
+    const freed: Doc = { ...next, shapes: next.shapes.map(s => s.id === 'step' ? { ...s, y: 600 } : s), connectors: next.connectors.slice(2) }
+    expect([...untangle(freed).paths.values()]).toEqual([null])
   })
-  it('moves a shape out of the way of a line', () => {
-    const r = untangle({ shapes: [S('a', 0, 0), S('m', 300, 0), S('b', 600, 0)], connectors: [C('a', 'right', 'b', 'left')] })
-    expect(r.after).toBe(0)
-    expect(r.moves.size).toBe(1)
+  it('makes room for a label instead of leading its straight line away', () => {
+    const r = run({ shapes: [S('a', 0, 200), S('b', 300, 0), S('c', 300, 200), S('d', 300, 400)], connectors: [C('a', 'right', 'b', 'left'), C('a', 'right', 'c', 'left', 'Yes'), C('a', 'right', 'd', 'left')] })
+    expect([r.before > 0, r.after]).toEqual([true, 0])
+    expect(r.paths.has('arightcleft')).toBe(false)
   })
-  it('moves only selected shapes', () => {
-    const doc: Doc = { shapes: [S('a', 0, 0), S('b', 0, 200), S('c', 300, 0), S('d', 300, 200)], connectors: [C('a', 'right', 'd', 'left'), C('b', 'right', 'c', 'left')] }
-    const r = untangle(doc, new Set(['a', 'b']))
+  it('clears two crossed lines', () => {
+    expect(run({ shapes: [S('a', 0, 0), S('b', 0, 200), S('c', 300, 0), S('d', 300, 200)], connectors: [C('a', 'right', 'd', 'left'), C('b', 'right', 'c', 'left')] }).after).toBe(0)
+  })
+  it('changes only connectors of the selected shapes', () => {
+    const r = run(requestFlow(), new Set(['start', 'q1']))
+    expect([...r.paths.keys()].every(id => id.includes('q1'))).toBe(true)
     expect(r.after).toBe(0)
-    expect([...r.moves.keys()].every(id => id === 'a' || id === 'b')).toBe(true)
+  })
+})
+
+describe('found paths', () => {
+  const drawn = (d: Doc, id: string) => connectorPoints(d.connectors.find(c => c.id === id)!, finder(d))!
+  const move = (d: Doc, by: Record<string, [number, number]>): Doc =>
+    ({ ...d, shapes: d.shapes.map(s => by[s.id] ? { ...s, x: s.x + by[s.id][0], y: s.y + by[s.id][1] } : s) })
+  const id = 'ask bottom > next left', { next } = run(skipStep()), path = drawn(next, id)
+  it('move along with both shapes', () => {
+    expect(drawn(move(next, { ask: [50, 30], next: [50, 30] }), id)).toEqual(path.map(p => ({ x: p.x + 50, y: p.y + 30 })))
+  })
+  it('stretch when one shape moves a little, and come back with it', () => {
+    const pts = drawn(move(next, { next: [40, 10] }), id)
+    expect(pts.length).toBe(path.length)
+    expect(pts.at(-1)).toEqual({ x: path.at(-1)!.x + 40, y: path.at(-1)!.y + 10 })
+    expect(pts.at(-2)!.y).toBe(pts.at(-1)!.y)
+    expect(drawn(next, id)).toEqual(path)
+  })
+  it('give way to a simple line when they no longer fit', () => {
+    const d = move(next, { next: [-900, 0] })
+    expect(drawn(d, id)).toEqual(drawn({ ...d, connectors: d.connectors.map(c => ({ ...c, id: c.id, path: undefined })) }, id))
   })
 })
 
@@ -141,8 +175,11 @@ export function disturbed(seed: number, levels: number, strays: number): Doc {
 describe('realistic diagrams', () => {
   it('fixes nearly all tangles in flows with a few misplaced shapes', () => {
     let before = 0, after = 0
-    for (let seed = 1; seed <= 15; seed++) {
-      const r = untangle(disturbed(seed * 104729, 3, 2))
+    for (let seed = 1; seed <= 40; seed++) {
+      const doc = disturbed(seed * 104729, 3, 2)
+      // No line can get to a shape that is buried under another one.
+      if (doc.shapes.some((a, i) => doc.shapes.slice(i + 1).some(b => intersects(a, b)))) continue
+      const r = run(doc)
       before += r.before; after += r.after
     }
     expect(before).toBeGreaterThan(20)
@@ -152,15 +189,10 @@ describe('realistic diagrams', () => {
 
 describe('random diagrams', () => {
   it.each([[6, 1], [10, 2], [16, 3]])('never get worse with %i shapes', (n, extra) => {
-        for (let seed = 1; seed <= 4; seed++) {
-      const doc = random(seed * 7919, n, extra)
-      const r = untangle(doc)
-      const next = apply(doc, r.moves)
-      expect(countTangled(doc)).toBe(r.before)
-      expect(countTangled(next)).toBe(r.after)
+    for (let seed = 1; seed <= 4; seed++) {
+      const r = run(random(seed * 7919, n, extra))
       expect(r.after).toBeLessThanOrEqual(r.before)
-      if (r.after === r.before) expect(r.moves.size).toBe(0)
-      for (const a of next.shapes) for (const b of next.shapes) if (a.id < b.id) expect(intersects(a, b)).toBe(false)
+      if (r.after === r.before) expect(r.paths.size).toBe(0)
     }
   }, 60000)
 })

@@ -42,6 +42,8 @@ export interface Connector extends TextProps, StrokeProps {
   from: ConnectorEnd
   to: ConnectorEnd
   heads: Heads
+  /** A path found by Untangle, ends included. Without it, or when it no longer fits, the line takes the simplest path. */
+  path?: Pt[]
 }
 
 export interface Doc { shapes: Shape[]; connectors: Connector[] }

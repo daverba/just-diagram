@@ -10,7 +10,7 @@ A small tool for drawing user flows and diagrams in the browser. No accounts and
 - **Color:** select shapes or connectors and use the color buttons above them.
 - **More actions:** right-click a shape, a connector or the canvas.
 - **Write:** double-click a shape or connector, or select it and start typing. Shapes grow taller to fit their text, and wider to keep a long word whole.
-- **Untangle:** moves as few shapes as possible so that connectors don't cross, run through shapes or cover each other. Connectors may share a line only from a common start or into a common end. Select several shapes to limit it to those.
+- **Untangle:** leads connectors around shapes and each other, so they don't cross, run through shapes or cover each other. Shapes stay where you put them. Connectors may share a line only from a common start or into a common end. Select several shapes to untangle only their connectors.
 - **Export:** "Download diagram" saves a PNG or SVG.
 
 | Shortcut | Action |

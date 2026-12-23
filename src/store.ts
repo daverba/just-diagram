@@ -44,8 +44,6 @@ interface State {
   view: View
   /** Alignment lines shown while dragging. */
   guides: Guide[]
-  /** Shapes sliding from where they were (`from`) to where they are now, `k` from 0 to 1. */
-  tween: { from: Map<string, Pt>; k: number } | null
   untangling: boolean
   toast: Toast | null
   saveFailed: boolean
@@ -57,7 +55,7 @@ const HISTORY = 200
 
 export const useStore = create<State>(() => ({
   doc: EMPTY, past: [], future: [], gesture: null, dragging: false,
-  selection: [], editing: null, mode: IDLE, view: { x: 0, y: 0, z: 1 }, guides: [], tween: null, untangling: false, toast: null, saveFailed: false,
+  selection: [], editing: null, mode: IDLE, view: { x: 0, y: 0, z: 1 }, guides: [], untangling: false, toast: null, saveFailed: false,
 }))
 const get = useStore.getState
 const set = useStore.setState
@@ -227,7 +225,7 @@ function finishPull({ fixed, edit }: Pull, end: ConnectorEnd, shape?: Shape) {
   const old = edit && doc.connectors.find(c => c.id === edit.id)
   if (edit && !old) return idle()
   if (old && edit && JSON.stringify(old[edit.end]) === JSON.stringify(end)) return set({ mode: IDLE, selection: [old.id] })
-  const c = old && edit ? { ...old, [edit.end]: end } : makeConnector(fixed, end)
+  const c = old && edit ? { ...old, [edit.end]: end, path: undefined } : makeConnector(fixed, end)
   change(d => ({
     shapes: shape ? [...d.shapes, shape] : d.shapes,
     connectors: old ? d.connectors.map(i => i === old ? c : i) : [...d.connectors, c],
@@ -344,29 +342,15 @@ export const dismissToast = () => set({ toast: null })
 
 const count = (n: number) => `${n} connector${n === 1 ? '' : 's'}`
 
-export function untangleMessage(before: number, after: number): Omit<Toast, 'id'> {
+export function untangleMessage(before: number, after: number, redrawn: number): Omit<Toast, 'id'> {
+  if (!before && redrawn) return { kind: 'success', title: 'Tidied up', text: `${count(redrawn)} took a simpler path.` }
   if (!before) return { kind: 'info', title: 'Nothing to untangle', text: 'All connectors are already clear.' }
-  if (after === before) return { kind: 'error', title: "Couldn't untangle", text: `${count(before)} still tangled. Nothing was moved.` }
+  if (after >= before) return { kind: 'error', title: "Couldn't untangle", text: `${count(after)} still tangled. There is no clear way around.` }
   if (after) return { kind: 'warning', title: 'Partly untangled', text: `${count(before - after)} untangled, ${after} still tangled.` }
   return { kind: 'success', title: 'Untangled', text: `${count(before)} untangled.` }
 }
 
-/** Slides shapes to their new places. Purely visual: the document already has the final positions. */
-function slide(from: Map<string, Pt>) {
-  if (matchMedia('(prefers-reduced-motion: reduce)').matches) return
-  const { doc } = get(), start = performance.now(), duration = 450
-  const step = (now: number) => {
-    const t = Math.max(0, (now - start) / duration)
-    // Any edit in the meantime ends the animation.
-    if (t >= 1 || get().doc !== doc) return set({ tween: null })
-    set({ tween: { from, k: 1 - (1 - t) ** 3 } })
-    requestAnimationFrame(step)
-  }
-  set({ tween: { from, k: 0 } })
-  requestAnimationFrame(step)
-}
-
-/** Untangles the whole diagram, or only the selected shapes when there are several. */
+/** Untangles the whole diagram, or only the connectors of the selected shapes when there are several. */
 export async function untangleDiagram() {
   if (get().untangling) return
   stopEditing()
@@ -377,18 +361,17 @@ export async function untangleDiagram() {
   try {
     const { doc, selection } = get()
     const chosen = new Set(doc.shapes.filter(s => selection.includes(s.id)).map(s => s.id))
-    const { moves, before, after } = untangle(doc, chosen.size > 1 ? chosen : undefined)
-    if (moves.size) {
-      const from = new Map(doc.shapes.filter(s => moves.has(s.id)).map(s => [s.id, { x: s.x, y: s.y }]))
-      patchShapes(moves)
+    const { paths, before, after } = untangle(doc, chosen.size > 1 ? chosen : undefined)
+    if (paths.size) {
+      change(d => ({ ...d, connectors: d.connectors.map(c => paths.has(c.id) ? { ...c, path: paths.get(c.id) ?? undefined } : c) }))
       const { view } = get(), r = canvasRect()
-      const hidden = get().doc.shapes.some(s => moves.has(s.id) && (
-        s.x * view.z + view.x < 0 || (s.x + s.w) * view.z + view.x > r.width ||
-        s.y * view.z + view.y < 0 || (s.y + s.h) * view.z + view.y > r.height))
+      const hidden = [...paths.values()].some(pts => pts?.some(p => {
+        const x = p.x * view.z + view.x, y = p.y * view.z + view.y
+        return x < 0 || x > r.width || y < 0 || y > r.height
+      }))
       if (hidden) zoomToFit()
-      slide(from)
     }
-    notify(untangleMessage(before, after))
+    notify(untangleMessage(before, after, paths.size))
   } finally {
     set({ untangling: false })
   }
@@ -588,7 +571,8 @@ export function parseDoc(json: string | null): Doc | null {
       stroke(s) && isHex(s.fill) && ['solid', 'transparent', 'none'].includes(s.fillMode) && typeof s.id === 'string' && s.kind in DEFAULT_SIZE && num(s.x, s.y, s.w, s.h, s.baseW, s.baseH) && text(s))
     const ids = new Set(shapes.map(s => s.id))
     const end = (e: ConnectorEnd) => e && (isAnchor(e) ? ids.has(e.shape) && SIDES.includes(e.side) : num(e.x, e.y))
-    const connectors = (styled(raw.connectors, LINE_STYLE) as Connector[]).filter(c =>
+    const path = (p: unknown) => Array.isArray(p) && p.length > 1 && p.every(i => i && num(i.x, i.y)) ? p as Pt[] : undefined
+    const connectors = (styled(raw.connectors, LINE_STYLE) as Connector[]).map(c => c.path ? { ...c, path: path(c.path) } : c).filter(c =>
       stroke(c) && typeof c.id === 'string' && end(c.from) && end(c.to) && ['none', 'end', 'both'].includes(c.heads) && text(c))
     return { shapes, connectors }
   } catch {

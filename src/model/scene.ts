@@ -60,14 +60,43 @@ export function pointsBetween(from: ConnectorEnd, to: ConnectorEnd, find: Find):
   return route({ p, side }, { p: q })
 }
 
-const routes = new Map<string, { a?: Shape; b?: Shape; from: ConnectorEnd; to: ConnectorEnd; pts: Pt[] }>()
+/**
+ * A path found by Untangle, adjusted to where the connector's ends are now: the first and last
+ * stretch follow their shapes. Null when that would fold the line back or run it through its own shapes.
+ */
+export function follow(path: Pt[], from: Pt, to: Pt, a?: Rect, b?: Rect): Pt[] | null {
+  const last = path.length - 1, was = path[0], end = path[last]
+  const dx = from.x - was.x, dy = from.y - was.y
+  if (Math.abs(to.x - end.x - dx) < 0.01 && Math.abs(to.y - end.y - dy) < 0.01) {
+    return Math.abs(dx) + Math.abs(dy) < 0.01 ? path : path.map(p => ({ x: p.x + dx, y: p.y + dy }))
+  }
+  if (last < 2) return null
+  const pts = path.map(p => ({ ...p }))
+  pts[0] = from; pts[last] = to
+  const flat = (p: Pt, q: Pt) => Math.abs(p.x - q.x) >= Math.abs(p.y - q.y)
+  if (flat(was, path[1])) pts[1].y = from.y; else pts[1].x = from.x
+  if (flat(path[last - 1], end)) pts[last - 1].y = to.y; else pts[last - 1].x = to.x
+  const step = (p: Pt, q: Pt) => q.x - p.x + q.y - p.y
+  const keeps = (i: number) => { const old = step(path[i], path[i + 1]); return step(pts[i], pts[i + 1]) * Math.sign(old) >= Math.min(Math.abs(old), 12) - 0.01 }
+  if (!keeps(0) || !keeps(last - 1)) return null
+  const through = (r: Rect | undefined, i: number, j: number) => r && pts.slice(i, j).some((p, k) => {
+    const q = pts[i + k + 1]
+    return Math.max(p.x, q.x) > r.x + 1 && Math.min(p.x, q.x) < r.x + r.w - 1 && Math.max(p.y, q.y) > r.y + 1 && Math.min(p.y, q.y) < r.y + r.h - 1
+  })
+  return through(a, 1, last) || through(b, 0, last - 1) ? null : pts
+}
+
+const routes = new Map<string, { a?: Shape; b?: Shape; from: ConnectorEnd; to: ConnectorEnd; path?: Pt[]; pts: Pt[] }>()
+
+const tip = (e: ConnectorEnd, s?: Shape): Pt => isAnchor(e) ? port(s!.kind, s!, e.side) : e
 
 export function connectorPoints(c: Connector, find: Find): Pt[] | null {
   const a = isAnchor(c.from) ? find(c.from) : undefined, b = isAnchor(c.to) ? find(c.to) : undefined
   const known = routes.get(c.id)
-  if (known && known.a === a && known.b === b && known.from === c.from && known.to === c.to) return known.pts
-  const pts = pointsBetween(c.from, c.to, find)
-  if (pts) routes.set(c.id, { a, b, from: c.from, to: c.to, pts })
+  if (known && known.a === a && known.b === b && known.from === c.from && known.to === c.to && known.path === c.path) return known.pts
+  if ((isAnchor(c.from) && !a) || (isAnchor(c.to) && !b)) return null
+  const pts = (c.path && follow(c.path, tip(c.from, a), tip(c.to, b), a, b)) ?? pointsBetween(c.from, c.to, find)
+  if (pts) routes.set(c.id, { a, b, from: c.from, to: c.to, path: c.path, pts })
   return pts
 }
 

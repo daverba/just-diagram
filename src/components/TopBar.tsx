@@ -29,7 +29,7 @@ export function TopBar() {
     <header className="topbar">
       <h1 className="logo">Just diagram</h1>
       <div className="topbar-right" ref={root}>
-        <button className="untangle" aria-busy={untangling} title="Move shapes so that no connectors cross" onMouseDown={e => e.preventDefault()} onClick={untangleDiagram}>Untangle</button>
+        <button className="untangle" aria-busy={untangling} title="Lead connectors around shapes and each other" onMouseDown={e => e.preventDefault()} onClick={untangleDiagram}>Untangle</button>
         <button className="download" disabled={empty} title={empty ? 'Add a shape first' : undefined}
           aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(!open)}>
           Download diagram

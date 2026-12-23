@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
+import { memo, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
 import { contains, dist, intersects, NORMAL, shapePath, union } from '../model/geometry'
 import { connectorPoints, DASH, finder, labelPrims, linePrims, pointsBetween, shapePrims, STROKE, type Prim } from '../model/scene'
 import { roundedPath } from '../model/route'
@@ -75,7 +75,7 @@ const MAC = /Mac|iP/.test(navigator.platform)
 type Drag = (e: PointerEvent, moved: boolean) => void
 
 export function Canvas() {
-  const { doc, view, selection, editing, mode, dragging, guides, tween } = useStore()
+  const { doc, view, selection, editing, mode, dragging, guides } = useStore()
   const svg = useRef<SVGSVGElement>(null)
   const [hover, setHover] = useState<Anchor | null>(null)
   const [marquee, setMarquee] = useState<Rect | null>(null)
@@ -283,20 +283,12 @@ export function Canvas() {
     })
   }
 
-  // What is drawn: the document, or shapes on their way to their new places.
-  const shown = useMemo(() => !tween ? doc : {
-    ...doc,
-    shapes: doc.shapes.map(s => {
-      const o = tween.from.get(s.id)
-      return o ? { ...s, x: o.x + (s.x - o.x) * tween.k, y: o.y + (s.y - o.y) * tween.k } : s
-    }),
-  }, [doc, tween])
-  const find = finder(shown)
-  const lines = shown.connectors.flatMap(c => {
+  const find = finder(doc)
+  const lines = doc.connectors.flatMap(c => {
     const pts = connectorPoints(c, find)
     return pts ? [{ c, pts }] : []
   })
-  const single = selection.length === 1 ? shown.shapes.find(s => s.id === selection[0]) : undefined
+  const single = selection.length === 1 ? doc.shapes.find(s => s.id === selection[0]) : undefined
 
   let draft: Prim[] = []
   if (mode.type === 'connecting' || mode.type === 'picking') {
@@ -305,10 +297,10 @@ export function Canvas() {
     const heads = edit ? doc.connectors.find(c => c.id === edit.id)?.heads : undefined
     if (pts) draft = linePrims(pts, heads ?? 'end')
   }
-  // While an end is dragged, only the draft is shown.
+  // While an end is dragged, only the draft is doc.
   const pulled = (mode.type === 'connecting' || mode.type === 'picking') && mode.edit?.id
   const visible = pulled ? lines.filter(l => l.c.id !== pulled) : lines
-  const ends = mode.type === 'idle' && !editing && !tween && selection.length === 1 ? lines.find(l => l.c.id === selection[0]) : undefined
+  const ends = mode.type === 'idle' && !editing && selection.length === 1 ? lines.find(l => l.c.id === selection[0]) : undefined
 
   // Idle: only the hovered edge's circle. Connecting: all four of the shape under the pointer.
   const ports: { s: Shape; side: Anchor['side']; on: boolean }[] = []
@@ -328,12 +320,12 @@ export function Canvas() {
         onPointerDown={onPointerDown} onPointerMove={onPointerMove} onDoubleClick={onDoubleClick} onContextMenu={onContextMenu}
         onPointerLeave={() => { setPointer(null); setHover(null) }}>
         <g transform={`translate(${view.x} ${view.y}) scale(${z})`}>
-          {shown.shapes.map(s => <ShapeView key={s.id} shape={s} editing={editing === s.id} />)}
+          {doc.shapes.map(s => <ShapeView key={s.id} shape={s} editing={editing === s.id} />)}
           {visible.map(({ c, pts }) => <LineView key={c.id} c={c} pts={pts} z={z} selected={selection.includes(c.id)} />)}
           {visible.map(({ c, pts }) => c.text && editing !== c.id && <LabelView key={c.id} c={c} pts={pts} />)}
 
           <g className="overlay" fill="none" stroke={ACCENT} strokeWidth={1.5 / z}>
-            {shown.shapes.filter(s => selection.includes(s.id)).map(s => <rect key={s.id} x={s.x} y={s.y} width={s.w} height={s.h} />)}
+            {doc.shapes.filter(s => selection.includes(s.id)).map(s => <rect key={s.id} x={s.x} y={s.y} width={s.w} height={s.h} />)}
             {guides.map((g, i) => <line key={i} {...g} stroke={GUIDE} strokeWidth={1 / z} />)}
             {marquee && <rect x={marquee.x} y={marquee.y} width={marquee.w} height={marquee.h} fill={ACCENT} fillOpacity={0.08} />}
           </g>

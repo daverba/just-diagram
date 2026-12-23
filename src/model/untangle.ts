@@ -1,29 +1,29 @@
-import { dist, intersects, skew } from './geometry'
-import { labelPoint } from './route'
-import { pointsBetween } from './scene'
+import { detour, effort, type Obstacle } from './detour'
+import { intersects, skew } from './geometry'
+import { BEND_COST, labelPoint, type End } from './route'
+import { connectorPoints, endOf, finder, pointsBetween } from './scene'
 import { labelLayout } from './text'
 import { isAnchor, shapeOf, type Connector, type ConnectorEnd, type Doc, type Pt, type Rect, type Shape } from './types'
 
-/* Finds tangled connectors and fixes them by moving as few shapes as possible, as little as
-   possible. Connection sides never change. */
+/* Finds tangled connectors and leads them around shapes and each other. Shapes never move and
+   connection sides never change. */
 
 /** Parallel lines closer than this read as one line. */
 const TOO_CLOSE = 8
 /** A line this close to a shape's outline reads as touching it. */
 const TOUCHING = 8
-/** Free space a moved shape keeps to other shapes, and the space it aims for next to lines. */
-const CLEAR = 24
-const LINE_CLEAR = 40
+/** Space that lines should keep to shapes. */
+const LINE_CLEAR = 20
 /** An outgoing and an incoming line may share only the short step out of their common point. */
 const SHARED_STEP = 40
 
-/** How many alternatives are kept while searching, and limits that keep it quick. */
-const beamFor = (connectors: number) => connectors <= 14 ? 4 : 2
-const MAX_ROUNDS = 60
-const MAX_CHECKS = 60000
-const PATIENCE = 4
-/** Shapes tried per round; more once progress stalls. */
-const FOCUS = 5
+/** What one tangle is worth, in pixels of detour. */
+const TANGLE = 3000
+/** Lines take their simplest path unless another one is worth it. */
+const DISTURB = 150
+const MAX_ROUNDS = 12
+/** Search steps after which the best result so far is used. */
+const MAX_EFFORT = 8_000_000
 
 /* ---------- when lines may share a path ---------- */
 
@@ -194,341 +194,206 @@ function shapeTangles(c: Connector, line: Line, s: Shape): number {
 /* ---------- a diagram being worked on ---------- */
 
 interface Graph {
-  original: Shape[]
   connectors: Connector[]
-  /** Indexes of each connector's shapes; -1 for a loose end. */
-  ends: [number, number][]
-  /** Connectors attached to each shape. */
-  attached: number[][]
+  shapes: Shape[]
+  ends: { from: End; to: End }[]
   labels: ({ w: number; h: number } | null)[]
-  routes: Map<string, Pt[]>
-  /** Tight spots per connector and shape that were already in the drawing. Those are left as they are. */
-  accepted: Uint8Array
-  /** Main direction of the flow, and connectors that must keep following it. */
-  axis: 'x' | 'y'
-  sign: 1 | -1
-  forward: (number | null)[]
+  /** Lines as they were drawn at the start, and as they would be drawn without a found path. */
+  original: Pt[][]
+  simple: Pt[][]
 }
 
 interface State {
-  shapes: Shape[]
   lines: Line[]
-  /** Problems per pair of connectors, and per connector and shape. */
+  /** Tangles per pair of connectors, and between each connector and all shapes. */
   pairs: Uint8Array
   hits: Float32Array
-  tangles: number
   score: number
 }
 
-const mid = (s: Rect, axis: 'x' | 'y') => axis === 'x' ? s.x + s.w / 2 : s.y + s.h / 2
-const gapAlong = (g: Pick<Graph, 'axis' | 'sign'>, a: Rect, b: Rect) => {
-  const [first, second] = g.sign > 0 ? [a, b] : [b, a]
-  return g.axis === 'x' ? second.x - first.x - first.w : second.y - first.y - first.h
-}
-
 function makeGraph(doc: Doc): Graph {
-  const index = new Map(doc.shapes.map((s, i) => [s.id, i]))
-  const connectors = doc.connectors.filter(c => c.strokeStyle !== 'none' && [c.from, c.to].every(e => !isAnchor(e) || index.has(e.shape)))
-  const ends = connectors.map((c): [number, number] => [index.get(shapeOf(c.from) ?? '') ?? -1, index.get(shapeOf(c.to) ?? '') ?? -1])
-  const attached = doc.shapes.map((): number[] => [])
-  ends.forEach(([a, b], i) => { if (a >= 0) attached[a].push(i); if (b >= 0 && a !== b) attached[b].push(i) })
-  let sx = 0, sy = 0, ax = 0, ay = 0
-  for (const [a, b] of ends) {
-    if (a < 0 || b < 0) continue
-    const dx = mid(doc.shapes[b], 'x') - mid(doc.shapes[a], 'x'), dy = mid(doc.shapes[b], 'y') - mid(doc.shapes[a], 'y')
-    sx += dx; sy += dy; ax += Math.abs(dx); ay += Math.abs(dy)
-  }
-  const flow = { axis: ax >= ay ? 'x' as const : 'y' as const, sign: ((ax >= ay ? sx : sy) >= 0 ? 1 : -1) as 1 | -1 }
+  const find = finder(doc)
+  const drawn = doc.connectors.flatMap(c => {
+    const pts = c.strokeStyle === 'none' ? null : connectorPoints(c, find)
+    return pts ? [{ c, pts }] : []
+  })
+  const connectors = drawn.map(d => d.c)
+  const end = (e: ConnectorEnd): End => isAnchor(e) ? endOf(find(e)!, e.side) : { p: e }
   return {
-    original: doc.shapes, connectors, ends, attached, routes: new Map(), ...flow,
-    accepted: new Uint8Array(connectors.length * doc.shapes.length),
+    connectors, shapes: doc.shapes, original: drawn.map(d => d.pts),
+    simple: drawn.map(d => d.c.path ? pointsBetween(d.c.from, d.c.to, find)! : d.pts),
+    ends: connectors.map(c => ({ from: end(c.from), to: end(c.to) })),
     labels: connectors.map(c => c.text ? labelLayout(c) : null),
-    forward: ends.map(([a, b]) => {
-      if (a < 0 || b < 0) return null
-      const gap = gapAlong(flow, doc.shapes[a], doc.shapes[b])
-      return gap >= 0 ? Math.min(gap, 40) : null
-    }),
   }
 }
 
-function drawLine(g: Graph, i: number, shape: (i: number) => Shape): Line {
-  const c = g.connectors[i]
-  const [ai, bi] = g.ends[i], a = ai < 0 ? null : shape(ai), b = bi < 0 ? null : shape(bi)
-  // Routes depend only on where the two ends are relative to each other.
-  const origin = a ?? { x: 0, y: 0 }
-  const key = `${i}|${b ? `${b.x - origin.x}|${b.y - origin.y}` : `${origin.x}|${origin.y}`}`
-  let rel = g.routes.get(key)
-  if (!rel) {
-    const pts = pointsBetween(c.from, c.to, e => a && e === c.from ? a : b!)!
-    rel = pts.map(p => ({ x: p.x - origin.x, y: p.y - origin.y }))
-    g.routes.set(key, rel)
-  }
-  const pts = rel.map(p => ({ x: p.x + origin.x, y: p.y + origin.y }))
+const samePath = (a: Pt[], b: Pt[]) => a.length === b.length && a.every((p, i) => near(p, b[i]))
+
+function makeLine(g: Graph, i: number, pts: Pt[]): Line {
   const l = g.labels[i], m = l && labelPoint(pts)
   const label = l && m && { x: m.x - l.w / 2 - 2, y: m.y - l.h / 2, w: l.w + 4, h: l.h }
   let x1 = label ? label.x : Infinity, y1 = label ? label.y : Infinity
   let x2 = label ? label.x + label.w : -Infinity, y2 = label ? label.y + label.h : -Infinity
-  let cost = (pts.length - 2) * 20
+  let cost = (pts.length - 2) * BEND_COST + (samePath(pts, g.simple[i]) ? 0 : DISTURB)
   pts.forEach((p, k) => {
     x1 = Math.min(x1, p.x); x2 = Math.max(x2, p.x); y1 = Math.min(y1, p.y); y2 = Math.max(y2, p.y)
-    if (k) cost += len(pts[k - 1], p) * 0.05
+    if (k) cost += len(pts[k - 1], p)
   })
   // Padded so that lines running too close together still count as touching.
   const pad = TOO_CLOSE / 2
   return { pts, label, cost, box: { x: x1 - pad, y: y1 - pad, w: x2 - x1 + 2 * pad, h: y2 - y1 + 2 * pad } }
 }
 
-/* Among equally untangled diagrams: fewer moved shapes, shorter moves, fewer turns.
-   Shapes with many connectors, such as a start, are the last to move. */
-function moveCost(g: Graph, i: number, s: Shape): number {
-  const o = g.original[i]
-  return s.x === o.x && s.y === o.y ? 0 : 150 + dist(s, o) * (1 + 0.3 * g.attached[i].length)
-}
+const hitsOf = (g: Graph, i: number, line: Line) => g.shapes.reduce((sum, s) => sum + shapeTangles(g.connectors[i], line, s), 0)
+const pairOf = (g: Graph, lines: Line[], i: number, j: number) => pairTangles(g.connectors[i], g.connectors[j], lines[i], lines[j])
 
-function hit(g: Graph, i: number, line: Line, j: number, s: Shape): number {
-  const v = shapeTangles(g.connectors[i], line, s)
-  return g.accepted[i * g.original.length + j] ? Math.floor(v) : v
-}
-
-const WEIGHT = 2000
-
-function makeState(g: Graph, shapes: Shape[]): State {
-  const n = shapes.length, m = g.connectors.length
-  const lines = g.ends.map((_, i) => drawLine(g, i, j => shapes[j]))
-  const pairs = new Uint8Array(m * m), hits = new Float32Array(m * n)
-  let tangles = 0
+function makeState(g: Graph): State {
+  const m = g.connectors.length, lines = g.original.map((pts, i) => makeLine(g, i, pts))
+  const st: State = { lines, pairs: new Uint8Array(m * m), hits: Float32Array.from(lines, (l, i) => hitsOf(g, i, l)), score: 0 }
   for (let i = 0; i < m; i++) {
-    for (let j = i + 1; j < m; j++) {
-      const t = pairTangles(g.connectors[i], g.connectors[j], lines[i], lines[j])
-      pairs[i * m + j] = pairs[j * m + i] = t
-      tangles += t
-    }
-    for (let s = 0; s < n; s++) tangles += hits[i * n + s] = hit(g, i, lines[i], s, shapes[s])
+    st.score += st.hits[i] * TANGLE + lines[i].cost
+    for (let j = i + 1; j < m; j++) st.score += (st.pairs[i * m + j] = st.pairs[j * m + i] = pairOf(g, lines, i, j)) * TANGLE
   }
-  return {
-    shapes, lines, pairs, hits, tangles,
-    score: tangles * WEIGHT + lines.reduce((sum, l) => sum + l.cost, 0) + shapes.reduce((sum, s, i) => sum + moveCost(g, i, s), 0),
-  }
+  return st
 }
 
-/** Score after moving some shapes, recomputing only what they affect. */
-function tryMove(g: Graph, st: State, moved: Map<number, Shape>): number {
-  const n = st.shapes.length, m = g.connectors.length
-  const shape = (i: number) => moved.get(i) ?? st.shapes[i]
-  const redrawn = new Map<number, Line>()
-  for (const s of moved.keys()) for (const c of g.attached[s]) {
-    if (!redrawn.has(c)) redrawn.set(c, drawLine(g, c, shape))
-  }
-  const line = (i: number) => redrawn.get(i) ?? st.lines[i]
-  let tangles = 0, tidy = 0
-  for (const [i, s] of moved) tidy += moveCost(g, i, s) - moveCost(g, i, st.shapes[i])
-  for (const [i, l] of redrawn) {
-    tidy += l.cost - st.lines[i].cost
+/** The same diagram with some lines drawn differently. */
+function redraw(g: Graph, st: State, changed: Map<number, Pt[]>): State {
+  const m = g.connectors.length, next: State = { lines: [...st.lines], pairs: st.pairs.slice(), hits: st.hits.slice(), score: st.score }
+  for (const [i, pts] of changed) next.lines[i] = makeLine(g, i, pts)
+  for (const i of changed.keys()) {
+    next.hits[i] = hitsOf(g, i, next.lines[i])
+    next.score += (next.hits[i] - st.hits[i]) * TANGLE + next.lines[i].cost - st.lines[i].cost
     for (let j = 0; j < m; j++) {
-      if (j === i || (redrawn.has(j) && j < i)) continue
-      tangles += pairTangles(g.connectors[i], g.connectors[j], l, line(j)) - st.pairs[i * m + j]
-    }
-    for (let s = 0; s < n; s++) tangles += hit(g, i, l, s, shape(s)) - st.hits[i * n + s]
-  }
-  for (const [s, moving] of moved) for (let i = 0; i < m; i++) {
-    if (!redrawn.has(i)) tangles += hit(g, i, st.lines[i], s, moving) - st.hits[i * n + s]
-  }
-  return st.score + tangles * WEIGHT + tidy
-}
-
-function tangledConnectors(g: Graph, st: State): Set<number> {
-  const n = st.shapes.length, m = g.connectors.length, out = new Set<number>()
-  for (let i = 0; i < m; i++) {
-    if (st.pairs.subarray(i * m, i * m + m).some(Boolean) || st.hits.subarray(i * n, i * n + n).some(v => v >= 1)) out.add(i)
-  }
-  return out
-}
-
-/* ---------- looking for better positions ---------- */
-
-/** Moved shapes keep clear of the rest, and the flow keeps its direction. */
-function allowed(g: Graph, st: State, moved: Map<number, Shape>): boolean {
-  for (const [i, s] of moved) {
-    const area = inset(s, -CLEAR)
-    for (let j = 0; j < st.shapes.length; j++) if (j !== i) {
-      const other = moved.get(j)
-      if (other ? j > i && moved.size === 2 && intersects(area, other) : intersects(area, st.shapes[j])) return false
-    }
-    for (const c of g.attached[i]) {
-      const min = g.forward[c], [a, b] = g.ends[c]
-      if (min !== null && gapAlong(g, moved.get(a) ?? st.shapes[a], moved.get(b) ?? st.shapes[b]) < min) return false
+      if (j === i || (changed.has(j) && j < i)) continue
+      const t = pairOf(g, next.lines, i, j)
+      next.score += (t - st.pairs[i * m + j]) * TANGLE
+      next.pairs[i * m + j] = next.pairs[j * m + i] = t
     }
   }
-  return true
+  return next
 }
 
-/** Promising places for a shape, nearest first: lined up with others, beside them, or just off a line. */
-function places(g: Graph, st: State, i: number, busy: Set<number>): Pt[] {
-  const s = st.shapes[i]
-  const linked = new Set(g.attached[i].flatMap(c => g.ends[c]))
-  const xs = new Map<number, boolean>(), ys = new Map<number, boolean>()
-  const add = (m: Map<number, boolean>, v: number, key: boolean) => m.set(v, key || !!m.get(v))
-  for (const d of [30, 60, 120, 180]) for (const k of [-d, d]) { add(xs, s.x + k, false); add(ys, s.y + k, false) }
-  st.shapes.forEach((o, j) => {
-    if (j === i) return
-    const key = linked.has(j)
-    add(xs, o.x + (o.w - s.w) / 2, key); add(xs, o.x + o.w + 60, key); add(xs, o.x - s.w - 60, key)
-    add(ys, o.y + (o.h - s.h) / 2, key); add(ys, o.y + o.h + 40, key); add(ys, o.y - s.h - 40, key)
+/** Connectors a line is tangled with. */
+const rivals = (g: Graph, st: State, i: number) => g.connectors.flatMap((_, j) => st.pairs[i * g.connectors.length + j] ? [j] : [])
+const isTangled = (g: Graph, st: State, i: number) => st.hits[i] >= 1 || rivals(g, st, i).length > 0
+
+/* ---------- looking for better paths ---------- */
+
+/** Ways to draw a connector, given the other lines. Lines in `ignore` are about to be redrawn. */
+function options(g: Graph, st: State, i: number, ignore: number[], price = TANGLE): Pt[][] {
+  const c = g.connectors[i], { from, to } = g.ends[i]
+  const others = st.lines.flatMap((l, j): Obstacle[] => {
+    if (j === i || ignore.includes(j)) return []
+    const share = mayShare(c, g.connectors[j])
+    return [{ pts: l.pts, label: l.label, shared: share.start || share.end }]
   })
-  for (const c of busy) {
-    const { pts } = st.lines[c]
-    for (let k = 0; k + 1 < pts.length; k++) {
-      if (heading(pts[k], pts[k + 1]) % 2 === 0) { add(ys, pts[k].y + LINE_CLEAR, false); add(ys, pts[k].y - s.h - LINE_CLEAR, false) }
-      else { add(xs, pts[k].x + LINE_CLEAR, false); add(xs, pts[k].x - s.w - LINE_CLEAR, false) }
+  // Joining a related line is neater, but sometimes only a path of its own is clear.
+  const found = [detour(from, to, g.shapes, others, price)]
+  if (others.some(o => o.shared)) found.push(detour(from, to, g.shapes, others.map(o => ({ ...o, shared: false })), price))
+  return [g.simple[i], ...found].filter(p => !!p)
+}
+
+/** Draws connectors one after another, each in the best way given the ones before it. */
+function redrawInTurn(g: Graph, st: State, order: number[]): State {
+  let now = st
+  order.forEach((i, k) => {
+    const waiting = order.slice(k + 1)
+    let best: State | null = null, bestScore = Infinity
+    for (const pts of options(g, now, i, waiting)) {
+      const next = redraw(g, now, new Map([[i, pts]]))
+      // Lines still waiting don't count yet.
+      const score = next.score - waiting.reduce((sum, j) => sum + next.pairs[i * g.connectors.length + j] * TANGLE, 0)
+      if (score < bestScore) { best = next; bestScore = score }
     }
-  }
-  // Every one-direction move, plus diagonal moves between the closest and the connected positions.
-  const pick = (m: Map<number, boolean>, now: number) => {
-    const sorted = [...m].sort((a, b) => Math.abs(a[0] - now) - Math.abs(b[0] - now))
-    return { all: sorted.map(e => e[0]), few: sorted.filter((e, k) => e[1] || k < 8).slice(0, 14).map(e => e[0]) }
-  }
-  const px = pick(xs, s.x), py = pick(ys, s.y)
-  const out: Pt[] = [
-    ...px.all.map(x => ({ x, y: s.y })), ...py.all.map(y => ({ x: s.x, y })),
-    ...px.few.flatMap(x => py.few.map(y => ({ x, y }))),
-  ]
-  return out.filter(p => p.x !== s.x || p.y !== s.y).sort((a, b) => dist(a, s) - dist(b, s))
+    if (best) now = best
+  })
+  return now
 }
-
-/** A shape and everything that follows only from it. */
-function branch(g: Graph, i: number): number[] {
-  const group = new Set([i])
-  for (let grew = true; grew;) {
-    grew = false
-    g.ends.forEach(([a, b]) => {
-      if (b < 0 || group.has(b) || !group.has(a)) return
-      if (g.attached[b].every(c => g.ends[c][1] !== b || group.has(g.ends[c][0]))) { group.add(b); grew = true }
-    })
-  }
-  return [...group]
-}
-
-const at = (s: Shape, p: Pt): Shape => ({ ...s, x: p.x, y: p.y })
 
 export interface Untangled {
-  /** New positions of the shapes that moved. */
-  moves: Map<string, Pt>
+  /** New paths; null for connectors that go back to the simplest one. */
+  paths: Map<string, Pt[] | null>
   /** Tangled connectors before and after. */
   before: number
   after: number
 }
 
-/** Untangles a diagram, moving only the shapes in `movable` when it is given. */
-export function untangle(doc: Doc, movable?: Set<string>): Untangled {
-  const g = makeGraph(doc)
-  const width = beamFor(g.connectors.length)
-  const canMove = (i: number) => i >= 0 && (!movable || movable.has(g.original[i].id))
-  const inScope = (i: number) => !movable || canMove(g.ends[i][0]) || canMove(g.ends[i][1])
-  const tangled = (st: State) => [...tangledConnectors(g, st)].filter(inScope).length
+/** Untangles a diagram, or only the connectors of the shapes in `chosen` when it is given. */
+export function untangle(doc: Doc, chosen?: Set<string>): Untangled {
+  const g = makeGraph(doc), all = g.connectors.map((_, i) => i)
+  const scope = all.filter(i => !chosen || [g.connectors[i].from, g.connectors[i].to].some(e => chosen.has(shapeOf(e) ?? '')))
+  const inScope = new Set(scope)
+  const tangled = (st: State) => scope.filter(i => isTangled(g, st, i))
 
-  makeState(g, doc.shapes).hits.forEach((v, k) => { g.accepted[k] = v % 1 > 0 ? 1 : 0 })
-  const start = makeState(g, doc.shapes)
-  const before = tangled(start)
-  if (!before) return { moves: new Map(), before: 0, after: 0 }
-
-  let best = start, bestLeft = before, beam = [start], checks = 0, stale = 0, fewest = start.tangles
-  const seen = new Set<string>()
-
-  for (let round = 0; round < MAX_ROUNDS && bestLeft && stale < PATIENCE && checks < MAX_CHECKS; round++) {
-    const found: { score: number; shapes: Shape[]; }[] = []
-    const quota = (MAX_CHECKS - checks) / beam.length
-    for (const st of beam) {
-      const busy = tangledConnectors(g, st)
-      const involved = new Map<number, number>()
-      const n = st.shapes.length, m = g.connectors.length
-      for (const c of busy) {
-        if (!inScope(c)) continue
-        let weight = 0
-        for (let j = 0; j < m; j++) weight += st.pairs[c * m + j]
-        for (let s = 0; s < n; s++) {
-          const v = st.hits[c * n + s]
-          weight += v
-          if (v) involved.set(s, (involved.get(s) ?? 0) + v)
-        }
-        // Prefer moving shapes whose connectors are mostly tangled.
-        for (const s of g.ends[c]) if (s >= 0) involved.set(s, (involved.get(s) ?? 0) + weight / g.attached[s].length)
-      }
-      const shapes = [...involved].filter(([i]) => canMove(i)).sort((a, b) => b[1] - a[1])
-        .slice(0, FOCUS * (stale + 1)).map(([i]) => i)
-      const local: typeof found = []
-      let left = quota
-      const consider = (moved: Map<number, Shape>) => {
-        if (left <= 0 || !allowed(g, st, moved)) return
-        left--; checks++
-        const score = tryMove(g, st, moved)
-        if (local.length < width * 2 || score < local[local.length - 1].score) {
-          local.push({ score, shapes: st.shapes.map((s, i) => moved.get(i) ?? s) })
-          local.sort((a, b) => a.score - b.score)
-          local.length = Math.min(local.length, width * 2)
-        }
-      }
-      for (let a = 0; a < shapes.length; a++) for (let b = a + 1; b < shapes.length; b++) {
-        const [i, j] = [shapes[a], shapes[b]], s = st.shapes[i], t = st.shapes[j]
-        consider(new Map([
-          [i, at(s, { x: t.x + (t.w - s.w) / 2, y: t.y + (t.h - s.h) / 2 })],
-          [j, at(t, { x: s.x + (s.w - t.w) / 2, y: s.y + (s.h - t.h) / 2 })],
-        ]))
-      }
-      // Taking turns by distance, so a limited number of checks is spread over all shapes.
-      const options = shapes.map(i => ({ i, spots: places(g, st, i, busy), group: branch(g, i).filter(canMove) }))
-      for (let k = 0, more = true; more && left > 0; k++) {
-        more = false
-        for (const { i, spots, group } of options) {
-          const p = spots[k]
-          if (!p) continue
-          more = true
-          const s = st.shapes[i]
-          consider(new Map([[i, at(s, p)]]))
-          if (group.length > 1 && k < 60) {
-            consider(new Map(group.map(j => [j, at(st.shapes[j], { x: st.shapes[j].x + p.x - s.x, y: st.shapes[j].y + p.y - s.y })])))
-          }
-        }
-      }
-      found.push(...local)
+  const start = makeState(g), before = tangled(start).length
+  let st = start, limit = 0
+  /** Goes on with the best of some ways to redraw, if it beats what is there. */
+  const improve = (ways: (() => State)[]) => {
+    let best = st
+    for (const way of ways) {
+      if (effort.spent > limit) break
+      const next = way()
+      if (next.score < best.score - 1) best = next
     }
-    found.sort((a, b) => a.score - b.score)
-    beam = []
-    for (const f of found) {
-      const key = f.shapes.map(s => `${s.x},${s.y}`).join()
-      if (seen.has(key)) continue
-      seen.add(key)
-      beam.push(makeState(g, f.shapes))
-      if (beam.length === width) break
-    }
-    if (!beam.length) break
-    stale++
-    for (const st of beam) {
-      if (st.tangles < fewest - 1e-4) { fewest = st.tangles; stale = 0 }
-      const leftOver = tangled(st)
-      if (leftOver < bestLeft || (leftOver === bestLeft && best !== start && st.score < best.score)) { best = st; bestLeft = leftOver }
-    }
+    const better = best !== st
+    st = best
+    return better
   }
 
-  // Put back any shape whose move turned out not to matter.
-  for (let again = true; again;) {
-    again = false
-    for (let i = 0; i < best.shapes.length; i++) {
-      const o = g.original[i], s = best.shapes[i]
-      if (s.x === o.x && s.y === o.y) continue
-      const back = new Map([[i, o]])
-      if (!allowed(g, best, back)) continue
-      const st = makeState(g, best.shapes.map((t, j) => j === i ? o : t))
-      if (st.tangles <= best.tangles + 1e-4 && tangled(st) <= bestLeft) { best = st; bestLeft = tangled(st); again = true }
-    }
+  const rivalsInScope = (now: State, i: number) => rivals(g, now, i).filter(j => inScope.has(j))
+  /** Ways to free one line: redraw it, the lines in its way, or all of them, in different orders. */
+  const waysFor = (now: State, i: number) => {
+    const near = rivalsInScope(now, i)
+    const orders = [[i], near, [i, ...near], [...near, i], ...near.flatMap(j => [[i, j], [j, i]])]
+    const ways = orders.map(order => () => redrawInTurn(g, now, order))
+    // Or cut through where it is shortest, and lead the lines in the way around it.
+    for (const price of [TANGLE / 10, TANGLE / 3]) ways.push(() => {
+      let best = now
+      for (const pts of options(g, now, i, [], price)) {
+        const cut = redraw(g, now, new Map([[i, pts]])), pushed = rivalsInScope(cut, i)
+        if (!pushed.length || pushed.length > 4) continue
+        const next = redrawInTurn(g, cut, pushed)
+        if (next.score < best.score) best = next
+      }
+      return best
+    })
+    return ways
   }
 
-  const moves = new Map<string, Pt>()
-  best.shapes.forEach((s, i) => { if (s.x !== g.original[i].x || s.y !== g.original[i].y) moves.set(s.id, { x: s.x, y: s.y }) })
-  return { moves, before, after: bestLeft }
+  const search = (from: State, thorough: boolean, share: number) => {
+    st = from
+    limit = effort.spent + MAX_EFFORT * share
+    for (let round = 0, better = true; better && round < MAX_ROUNDS; round++) {
+      better = false
+      for (const i of tangled(st)) {
+        if (!isTangled(g, st, i)) continue
+        // A neighbour's own fix may be neater and solve this tangle too.
+        const now = st
+        if (improve(thorough ? [i, ...rivalsInScope(now, i)].flatMap(c => waysFor(now, c)) : [() => redrawInTurn(g, now, [i])])) better = true
+      }
+    }
+    // Paths from an earlier untangling, or from early in this one, may have become longer than needed.
+    for (const i of scope) if (!samePath(st.lines[i].pts, g.simple[i])) improve([() => redrawInTurn(g, st, [i])])
+    return st
+  }
+  // One line at a time gets far in a large diagram; starting over with more care is often neater in a small one.
+  const quick = search(start, false, 0.5)
+  const results = before ? [quick, search(quick, true, 0.25), search(start, true, 0.25)] : [quick]
+  st = results.reduce((a, b) => b.score < a.score ? b : a)
+  if (before && tangled(st).length >= before) st = start
+
+  const paths = new Map<string, Pt[] | null>()
+  for (const i of scope) {
+    const { pts } = st.lines[i]
+    if (samePath(pts, g.original[i])) continue
+    paths.set(g.connectors[i].id, samePath(g.simple[i], pts) ? null : pts)
+  }
+  return { paths, before, after: tangled(st).length }
 }
 
 /** How many connectors are tangled right now. */
 export function countTangled(doc: Doc): number {
-  const g = makeGraph(doc)
-  return tangledConnectors(g, makeState(g, doc.shapes)).size
+  const g = makeGraph(doc), st = makeState(g)
+  return g.connectors.filter((_, i) => isTangled(g, st, i)).length
 }

@@ -25,8 +25,8 @@ const HEIGHT = 44
 const PANEL = { w: 366, h: 126 }
 
 export function Toolbar() {
-  const { doc, selection, dragging, mode, tween } = useStore()
-  if (dragging || tween || mode.type !== 'idle' || !selection.length) return null
+  const { doc, selection, dragging, mode } = useStore()
+  if (dragging || mode.type !== 'idle' || !selection.length) return null
   const bounds = selectionBounds(doc, selection)
   if (!bounds) return null
   return <Bar key={selection.join()} bounds={bounds} shapes={doc.shapes.filter(s => selection.includes(s.id))} connectors={doc.connectors.filter(c => selection.includes(c.id))} />
