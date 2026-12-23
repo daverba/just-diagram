@@ -1,0 +1,24 @@
+import { KINDS, KIND_LABEL } from '../model/types'
+import { canvasRect, connectToNew, useStore } from '../store'
+import { ShapeIcon } from './icons'
+
+const W = 208, H = 56
+
+/** Shown where a connector was dropped on empty canvas. */
+export function ShapePicker() {
+  const mode = useStore(s => s.mode)
+  const view = useStore(s => s.view)
+  if (mode.type !== 'picking') return null
+  const r = canvasRect()
+  const left = Math.max(8, Math.min(r.width - W - 8, mode.at.x * view.z + view.x + 12))
+  const top = Math.max(8, Math.min(r.height - H - 8, mode.at.y * view.z + view.y + 12))
+  return (
+    <div className="panel picker" style={{ left, top }} role="menu" aria-label="Choose a shape to connect">
+      {KINDS.map((kind, i) => (
+        <button key={kind} role="menuitem" autoFocus={!i} title={KIND_LABEL[kind]} aria-label={KIND_LABEL[kind]} onClick={() => connectToNew(kind)}>
+          <ShapeIcon kind={kind} />
+        </button>
+      ))}
+    </div>
+  )
+}
