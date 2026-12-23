@@ -10,6 +10,8 @@ export function useShortcuts() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.target as Element).closest?.('textarea, input')) return
+      // Alt is used for copying while dragging; on Windows it would otherwise open the browser menu.
+      if (e.key === 'Alt') return e.preventDefault()
       const { selection, view, mode, gesture } = useStore.getState()
       if (gesture) return
       const run = (fn: () => void) => { e.preventDefault(); fn() }

@@ -138,6 +138,60 @@ describe('connector ends', () => {
   })
 })
 
+describe('dragging out copies', () => {
+  const dragCopy = (ids: string[], linked: boolean) => {
+    st.beginGesture(true)
+    const copies = st.startCopying(get().doc, ids)!
+    copies.place(10, 5, linked); copies.place(0, 200, linked)
+    st.endGesture()
+  }
+  it('leaves the original and its connectors alone', () => {
+    link(); const before = get().doc
+    dragCopy([shapes()[1].id], false)
+    expect(shapes().slice(0, 2)).toEqual(before.shapes)
+    expect(shapes()[2]).toMatchObject({ kind: 'diamond', x: shapes()[1].x, y: shapes()[1].y + 200 })
+    expect(lines()).toHaveLength(1)
+    expect(get().selection).toEqual([shapes()[2].id])
+    st.undo(); expect(get().doc).toEqual(before)
+  })
+  it('keeps the connections when asked, in either direction', () => {
+    link(); st.restyle(null, () => ({ stroke: '#e05634' }))
+    dragCopy([shapes()[1].id], true)
+    expect(lines()[1]).toMatchObject({ from: lines()[0].from, to: { shape: shapes()[2].id, side: 'left' }, stroke: '#e05634' })
+    dragCopy([shapes()[0].id], true)
+    // The first shape has two connectors by now, and its copy gets both.
+    expect(lines().slice(2).map(c => [shapeOf(c.from), shapeOf(c.to)])).toEqual([[shapes()[3].id, shapes()[1].id], [shapes()[3].id, shapes()[2].id]])
+  })
+  it('copies connectors inside a group once', () => {
+    link(); dragCopy(shapes().map(s => s.id), true)
+    expect([shapes().length, lines().length]).toEqual([4, 2])
+    expect(new Set([...shapes(), ...lines()].map(i => i.id)).size).toBe(6)
+  })
+})
+
+describe('a new shape from the picker', () => {
+  const drop = (side: 'top' | 'right' | 'bottom' | 'left', at: { x: number; y: number }) => {
+    st.setMode({ type: 'connecting', fixed: { shape: shapes()[0].id, side }, at, target: null })
+    st.dropConnector(at); st.connectToNew('rect')
+    return shapes().at(-1)!
+  }
+  it('is entered from the left, wherever it was dropped', () => {
+    for (const [side, at] of [['right', { x: 200, y: 300 }], ['bottom', { x: 0, y: 250 }], ['top', { x: 0, y: -250 }]] as const) {
+      const s = drop(side, at)
+      expect(lines().at(-1)!.to).toEqual({ shape: s.id, side: 'left' })
+      expect([s.x, s.y + s.h / 2]).toEqual([at.x, at.y])
+    }
+  })
+  it('never covers the shape it is connected to', () => {
+    for (const [side, at] of [['left', { x: -130, y: 0 }], ['bottom', { x: 0, y: 80 }], ['top', { x: 0, y: -80 }]] as const) {
+      const s = drop(side, at)
+      expect(lines().at(-1)!.to).toMatchObject({ side: 'left' })
+      expect(intersects(s, shapes()[0])).toBe(false)
+      st.undo()
+    }
+  })
+})
+
 it('brings shapes to the front and back', () => {
   const [a, b] = shapes().map(s => s.id)
   st.select([a]); st.restack('front'); expect(shapes().map(s => s.id)).toEqual([b, a])

@@ -237,16 +237,34 @@ function finishPull({ fixed, edit }: Pull, end: ConnectorEnd, shape?: Shape) {
 
 export const connect = (from: ConnectorEnd, to: ConnectorEnd) => finishPull({ fixed: from }, to)
 
+/** Moves a new shape off the shape it is connected to, in the direction the connector was pulled. */
+function clearOf(s: Shape, source: Shape | undefined, at: Pt): Shape {
+  const gap = 40
+  if (!source || !intersects({ x: s.x - gap / 2, y: s.y - gap / 2, w: s.w + gap, h: s.h + gap }, source)) return s
+  const out: Record<Side, number> = {
+    left: source.x - at.x, right: at.x - source.x - source.w, top: source.y - at.y, bottom: at.y - source.y - source.h,
+  }
+  switch (SIDES.reduce((a, b) => out[b] > out[a] ? b : a)) {
+    case 'left': return { ...s, x: source.x - s.w - gap }
+    case 'right': return { ...s, x: source.x + source.w + gap }
+    case 'top': return { ...s, y: source.y - s.h - gap }
+    case 'bottom': return { ...s, y: source.y + source.h + gap }
+  }
+}
+
 /** Creates a shape where a connector was dropped, already connected. */
 export function connectToNew(kind: ShapeKind) {
   const { mode, doc } = get()
   if (mode.type !== 'picking') return
   const pts = pointsBetween(mode.fixed, mode.at, finder(doc))
   if (!pts) return idle()
-  const side = arrivalSide(pts)
+  // Connectors enter a new shape from the left. When it is the start that was dragged away, the
+  // new shape is the one the connector leaves, so the closest side is used.
+  const side = mode.edit?.end === 'from' ? arrivalSide(pts) : 'left'
   const p = port(kind, { x: 0, y: 0, ...DEFAULT_SIZE[kind] }, side)
   const s = makeShape(kind, { x: mode.at.x - p.x, y: mode.at.y - p.y })
-  finishPull(mode, { shape: s.id, side }, s)
+  const source = doc.shapes.find(i => i.id === shapeOf(mode.fixed))
+  finishPull(mode, { shape: s.id, side }, clearOf(s, source, mode.at))
 }
 
 /** Keeps the connector with a loose end where it was dropped. */
@@ -431,9 +449,9 @@ export function remeasure() {
 let clipboard: Doc = EMPTY
 let pastes = 0
 
-function picked(): Doc {
-  const { doc, selection } = get()
-  const ids = new Set(selection)
+/** The part of a diagram that is copied when these items are. */
+function partOf(doc: Doc, items: string[]): Doc {
+  const ids = new Set(items)
   return {
     shapes: doc.shapes.filter(s => ids.has(s.id)),
     // Connectors come along when nothing they are attached to is left behind.
@@ -443,20 +461,55 @@ function picked(): Doc {
     }),
   }
 }
+const picked = () => partOf(get().doc, get().selection)
 
 const isEmpty = (d: Doc) => !d.shapes.length && !d.connectors.length
 
+/** Copies a part under new ids. Ends attached to shapes outside the part stay attached to them. */
+function clone(part: Doc, dx: number, dy: number, rename: (id: string) => string): Doc {
+  const own = new Set(part.shapes.map(s => s.id))
+  const relink = (e: ConnectorEnd) => isAnchor(e) && own.has(e.shape) ? { ...e, shape: rename(e.shape) } : e
+  return {
+    shapes: part.shapes.map(s => ({ ...s, id: rename(s.id), x: s.x + dx, y: s.y + dy })),
+    connectors: part.connectors.map(c => {
+      const moved = shiftLoose(c, dx, dy)
+      return { ...moved, id: rename(c.id), from: relink(moved.from), to: relink(moved.to) }
+    }),
+  }
+}
+
+const renamer = () => {
+  const names = new Map<string, string>()
+  return (id: string) => names.get(id) ?? names.set(id, uid()).get(id)!
+}
+
+const join = (d: Doc, extra: Doc): Doc => ({ shapes: [...d.shapes, ...extra.shapes], connectors: [...d.connectors, ...extra.connectors] })
+const idsOf = (d: Doc) => [...d.shapes, ...d.connectors].map(i => i.id)
+
 function insert(part: Doc, dx: number, dy: number) {
   if (isEmpty(part)) return
-  const ids = new Map(part.shapes.map(s => [s.id, uid()]))
-  const shapes = part.shapes.map(s => ({ ...s, id: ids.get(s.id)!, x: s.x + dx, y: s.y + dy }))
-  const relink = (e: ConnectorEnd) => isAnchor(e) ? { ...e, shape: ids.get(e.shape)! } : e
-  const connectors = part.connectors.map(c => {
-    const moved = shiftLoose(c, dx, dy)
-    return { ...moved, id: uid(), from: relink(moved.from), to: relink(moved.to) }
-  })
-  change(d => ({ shapes: [...d.shapes, ...shapes], connectors: [...d.connectors, ...connectors] }))
-  set({ selection: [...shapes, ...connectors].map(i => i.id) })
+  const copy = clone(part, dx, dy, renamer())
+  change(d => join(d, copy))
+  set({ selection: idsOf(copy) })
+}
+
+/** Dragging copies out of `items`. Call `place` on every move; the originals stay where they were. */
+export function startCopying(base: Doc, items: string[]) {
+  const part = partOf(base, items), shapes = new Set(part.shapes.map(s => s.id)), rename = renamer()
+  // Connectors between a copied shape and one that isn't.
+  const links = base.connectors.filter(c =>
+    [c.from, c.to].some(e => isAnchor(e) && shapes.has(e.shape)) && [c.from, c.to].some(e => isAnchor(e) && !shapes.has(e.shape)))
+  if (isEmpty(part)) return null
+  return {
+    /** The copies themselves, which shouldn't snap to each other. */
+    ids: new Set(part.shapes.map(s => rename(s.id))),
+    place(dx: number, dy: number, linked: boolean) {
+      const copy = clone(part, dx, dy, rename)
+      const attached = linked ? clone({ shapes: part.shapes, connectors: links }, 0, 0, rename).connectors : []
+      change(() => join(base, { ...copy, connectors: [...copy.connectors, ...attached] }))
+      set({ selection: idsOf(copy) })
+    },
+  }
 }
 
 export const canCopy = () => !isEmpty(picked())

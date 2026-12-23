@@ -5,7 +5,7 @@ import { roundedPath } from '../model/route'
 import { fit, MIN_H, MIN_W } from '../model/text'
 import { isAnchor, shapeOf, SIDES, type Anchor, type Connector, type Pt, type Rect, type Shape } from '../model/types'
 import {
-  addShape, beginGesture, connectTarget, dragItems, dropConnector, endGesture, hoverPort, idle, pan, patchShapes, portCircle, select, setCanvas, setMode, snapBox, snapNew,
+  addShape, beginGesture, connectTarget, dragItems, dropConnector, endGesture, startCopying, hoverPort, idle, pan, patchShapes, portCircle, select, setCanvas, setMode, snapBox, snapNew,
   startEditing, stopEditing, toggle, toWorld, useStore, zoomTo,
 } from '../store'
 import { ContextMenu } from './ContextMenu'
@@ -82,6 +82,7 @@ export function Canvas() {
   const [pointer, setPointer] = useState<Pt | null>(null)
   const [space, setSpace] = useState(false)
   const [panning, setPanning] = useState(false)
+  const [copying, setCopying] = useState(false)
   const { z } = view
 
   useEffect(() => {
@@ -214,12 +215,12 @@ export function Canvas() {
   }
 
   const press = (e: ReactPointerEvent, id: string, p: Pt) => {
-    if (e.shiftKey) return toggle(id)
+    if (e.shiftKey && !e.altKey) return toggle(id)
     const already = selection.includes(id)
     const ids = already ? selection : [id]
     if (!already) select(ids)
     const line = lines.find(l => l.c.id === id)
-    if (line && ids.length === 1) {
+    if (line && ids.length === 1 && !e.altKey) {
       // Grabbing a connector by its tip moves that end, even before it is selected.
       if (dist(p, line.pts[line.pts.length - 1]) < 10 / z) return pull(e, id, 'to')
       if (dist(p, line.pts[0]) < 10 / z) return pull(e, id, 'from')
@@ -228,15 +229,24 @@ export function Canvas() {
     const moving = doc.shapes.filter(s => ids.includes(s.id))
     const box = union(moving), movingIds = new Set(ids)
     beginGesture()
+    // Option / Alt drags out a copy; with Shift it keeps the original's connections. Once pressed
+    // they stay in effect, so letting go of the key just before the mouse doesn't matter.
+    let copies: ReturnType<typeof startCopying> = null, linked = false
     track(e, m => {
       if (!box && !loose.length) return
+      if (m.altKey) {
+        copies ??= startCopying(doc, ids)
+        if (copies) { linked ||= m.shiftKey; setCopying(true) }
+      }
       const q = toWorld(m.clientX, m.clientY)
       if (!useStore.getState().dragging) { setHover(null); useStore.setState({ dragging: true }) }
       const dx = q.x - p.x, dy = q.y - p.y
-      const d = box ? snapBox({ ...box, x: box.x + dx, y: box.y + dy }, movingIds, !m.metaKey && !m.ctrlKey) : { x: 0, y: 0 }
-      dragItems(moving, loose, dx + d.x, dy + d.y)
+      const d = box ? snapBox({ ...box, x: box.x + dx, y: box.y + dy }, copies?.ids ?? movingIds, !m.metaKey && !m.ctrlKey) : { x: 0, y: 0 }
+      if (copies) copies.place(dx + d.x, dy + d.y, linked)
+      else dragItems(moving, loose, dx + d.x, dy + d.y)
     }, (_, moved) => {
       endGesture()
+      setCopying(false)
       if (!moved && already && selection.length > 1) select([id])
     })
   }
@@ -310,7 +320,7 @@ export function Canvas() {
     if (s) for (const side of SIDES) if (s.id !== shapeOf(mode.fixed) || side !== (mode.fixed as Anchor).side) ports.push({ s, side, on: side === mode.target.side })
   }
 
-  const cursor = panning ? 'grabbing' : space ? 'grab' : mode.type === 'placing' || mode.type === 'connecting' ? 'crosshair' : undefined
+  const cursor = panning ? 'grabbing' : copying ? 'copy' : space ? 'grab' : mode.type === 'placing' || mode.type === 'connecting' ? 'crosshair' : undefined
 
   return (
     <main className="canvas">

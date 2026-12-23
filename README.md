@@ -21,6 +21,8 @@ A small tool for drawing user flows and diagrams in the browser. No accounts and
 | ⌘Z, ⇧⌘Z | Undo, redo |
 | ⌘C, ⌘X, ⌘V, ⌘D | Copy, cut, paste, duplicate |
 | ⌘A, ⇧ + click | Select all, add to selection |
+| ⌥/Alt + drag | Duplicate |
+| ⌥/Alt + ⇧ + drag | Duplicate with its connections |
 | ⇧ while resizing | Keep proportions |
 | ⌘/Ctrl while dragging | Turn off snapping |
 | Arrows, ⇧ + arrows | Move by 1 or 10 |
