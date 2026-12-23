@@ -1,8 +1,8 @@
 import { dist, intersects, skew } from './geometry'
-import { labelPoint, route } from './route'
-import { endOf } from './scene'
+import { labelPoint } from './route'
+import { pointsBetween } from './scene'
 import { labelLayout } from './text'
-import type { Anchor, Connector, Doc, Pt, Rect, Shape } from './types'
+import { isAnchor, shapeOf, type Connector, type ConnectorEnd, type Doc, type Pt, type Rect, type Shape } from './types'
 
 /* Finds tangled connectors and fixes them by moving as few shapes as possible, as little as
    possible. Connection sides never change. */
@@ -27,7 +27,8 @@ const FOCUS = 5
 
 /* ---------- when lines may share a path ---------- */
 
-const same = (a: Anchor, b: Anchor) => a.shape === b.shape && a.side === b.side
+const same = (a: ConnectorEnd, b: ConnectorEnd) =>
+  isAnchor(a) ? isAnchor(b) && a.shape === b.shape && a.side === b.side : !isAnchor(b) && a.x === b.x && a.y === b.y
 
 /**
  * The one rule for shared lines: connectors may run together from a common start or into a
@@ -180,7 +181,7 @@ const CRAMPED = 0.15
 function shapeTangles(c: Connector, line: Line, s: Shape): number {
   if (!intersects(line.box, inset(s, -LINE_CLEAR))) return 0
   const label = line.label && coversLabel(s, line.label) ? 1 : 0
-  const starts = s.id === c.from.shape, ends = s.id === c.to.shape
+  const starts = s.id === shapeOf(c.from), ends = s.id === shapeOf(c.to)
   if (starts || ends) {
     // A connector meets its own shapes only at its two ends.
     const rest = line.pts.slice(starts ? 1 : 0, ends ? -1 : undefined)
@@ -195,7 +196,7 @@ function shapeTangles(c: Connector, line: Line, s: Shape): number {
 interface Graph {
   original: Shape[]
   connectors: Connector[]
-  /** Indexes of each connector's shapes. */
+  /** Indexes of each connector's shapes; -1 for a loose end. */
   ends: [number, number][]
   /** Connectors attached to each shape. */
   attached: number[][]
@@ -227,12 +228,13 @@ const gapAlong = (g: Pick<Graph, 'axis' | 'sign'>, a: Rect, b: Rect) => {
 
 function makeGraph(doc: Doc): Graph {
   const index = new Map(doc.shapes.map((s, i) => [s.id, i]))
-  const connectors = doc.connectors.filter(c => index.has(c.from.shape) && index.has(c.to.shape))
-  const ends = connectors.map((c): [number, number] => [index.get(c.from.shape)!, index.get(c.to.shape)!])
+  const connectors = doc.connectors.filter(c => c.strokeStyle !== 'none' && [c.from, c.to].every(e => !isAnchor(e) || index.has(e.shape)))
+  const ends = connectors.map((c): [number, number] => [index.get(shapeOf(c.from) ?? '') ?? -1, index.get(shapeOf(c.to) ?? '') ?? -1])
   const attached = doc.shapes.map((): number[] => [])
-  ends.forEach(([a, b], i) => { attached[a].push(i); if (a !== b) attached[b].push(i) })
+  ends.forEach(([a, b], i) => { if (a >= 0) attached[a].push(i); if (b >= 0 && a !== b) attached[b].push(i) })
   let sx = 0, sy = 0, ax = 0, ay = 0
   for (const [a, b] of ends) {
+    if (a < 0 || b < 0) continue
     const dx = mid(doc.shapes[b], 'x') - mid(doc.shapes[a], 'x'), dy = mid(doc.shapes[b], 'y') - mid(doc.shapes[a], 'y')
     sx += dx; sy += dy; ax += Math.abs(dx); ay += Math.abs(dy)
   }
@@ -242,22 +244,26 @@ function makeGraph(doc: Doc): Graph {
     accepted: new Uint8Array(connectors.length * doc.shapes.length),
     labels: connectors.map(c => c.text ? labelLayout(c) : null),
     forward: ends.map(([a, b]) => {
+      if (a < 0 || b < 0) return null
       const gap = gapAlong(flow, doc.shapes[a], doc.shapes[b])
       return gap >= 0 ? Math.min(gap, 40) : null
     }),
   }
 }
 
-function drawLine(g: Graph, i: number, a: Shape, b: Shape): Line {
+function drawLine(g: Graph, i: number, shape: (i: number) => Shape): Line {
   const c = g.connectors[i]
-  // Routes depend only on where the shapes are relative to each other.
-  const key = `${i}|${b.x - a.x}|${b.y - a.y}`
+  const [ai, bi] = g.ends[i], a = ai < 0 ? null : shape(ai), b = bi < 0 ? null : shape(bi)
+  // Routes depend only on where the two ends are relative to each other.
+  const origin = a ?? { x: 0, y: 0 }
+  const key = `${i}|${b ? `${b.x - origin.x}|${b.y - origin.y}` : `${origin.x}|${origin.y}`}`
   let rel = g.routes.get(key)
   if (!rel) {
-    rel = route(endOf(a, c.from.side), endOf(b, c.to.side)).map(p => ({ x: p.x - a.x, y: p.y - a.y }))
+    const pts = pointsBetween(c.from, c.to, e => a && e === c.from ? a : b!)!
+    rel = pts.map(p => ({ x: p.x - origin.x, y: p.y - origin.y }))
     g.routes.set(key, rel)
   }
-  const pts = rel.map(p => ({ x: p.x + a.x, y: p.y + a.y }))
+  const pts = rel.map(p => ({ x: p.x + origin.x, y: p.y + origin.y }))
   const l = g.labels[i], m = l && labelPoint(pts)
   const label = l && m && { x: m.x - l.w / 2 - 2, y: m.y - l.h / 2, w: l.w + 4, h: l.h }
   let x1 = label ? label.x : Infinity, y1 = label ? label.y : Infinity
@@ -288,7 +294,7 @@ const WEIGHT = 2000
 
 function makeState(g: Graph, shapes: Shape[]): State {
   const n = shapes.length, m = g.connectors.length
-  const lines = g.ends.map(([a, b], i) => drawLine(g, i, shapes[a], shapes[b]))
+  const lines = g.ends.map((_, i) => drawLine(g, i, j => shapes[j]))
   const pairs = new Uint8Array(m * m), hits = new Float32Array(m * n)
   let tangles = 0
   for (let i = 0; i < m; i++) {
@@ -311,7 +317,7 @@ function tryMove(g: Graph, st: State, moved: Map<number, Shape>): number {
   const shape = (i: number) => moved.get(i) ?? st.shapes[i]
   const redrawn = new Map<number, Line>()
   for (const s of moved.keys()) for (const c of g.attached[s]) {
-    if (!redrawn.has(c)) redrawn.set(c, drawLine(g, c, shape(g.ends[c][0]), shape(g.ends[c][1])))
+    if (!redrawn.has(c)) redrawn.set(c, drawLine(g, c, shape))
   }
   const line = (i: number) => redrawn.get(i) ?? st.lines[i]
   let tangles = 0, tidy = 0
@@ -395,7 +401,7 @@ function branch(g: Graph, i: number): number[] {
   for (let grew = true; grew;) {
     grew = false
     g.ends.forEach(([a, b]) => {
-      if (group.has(b) || !group.has(a)) return
+      if (b < 0 || group.has(b) || !group.has(a)) return
       if (g.attached[b].every(c => g.ends[c][1] !== b || group.has(g.ends[c][0]))) { group.add(b); grew = true }
     })
   }
@@ -416,8 +422,8 @@ export interface Untangled {
 export function untangle(doc: Doc, movable?: Set<string>): Untangled {
   const g = makeGraph(doc)
   const width = beamFor(g.connectors.length)
-  const canMove = (i: number) => !movable || movable.has(g.original[i].id)
-  const inScope = (i: number) => canMove(g.ends[i][0]) || canMove(g.ends[i][1])
+  const canMove = (i: number) => i >= 0 && (!movable || movable.has(g.original[i].id))
+  const inScope = (i: number) => !movable || canMove(g.ends[i][0]) || canMove(g.ends[i][1])
   const tangled = (st: State) => [...tangledConnectors(g, st)].filter(inScope).length
 
   makeState(g, doc.shapes).hits.forEach((v, k) => { g.accepted[k] = v % 1 > 0 ? 1 : 0 })
@@ -445,7 +451,7 @@ export function untangle(doc: Doc, movable?: Set<string>): Untangled {
           if (v) involved.set(s, (involved.get(s) ?? 0) + v)
         }
         // Prefer moving shapes whose connectors are mostly tangled.
-        for (const s of g.ends[c]) involved.set(s, (involved.get(s) ?? 0) + weight / g.attached[s].length)
+        for (const s of g.ends[c]) if (s >= 0) involved.set(s, (involved.get(s) ?? 0) + weight / g.attached[s].length)
       }
       const shapes = [...involved].filter(([i]) => canMove(i)).sort((a, b) => b[1] - a[1])
         .slice(0, FOCUS * (stale + 1)).map(([i]) => i)

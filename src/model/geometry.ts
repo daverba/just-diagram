@@ -10,28 +10,44 @@ const n = (v: number) => Math.round(v * 100) / 100
 /** Horizontal slant of the parallelogram. Depends on width only, so text fitting stays closed-form. */
 export const skew = (w: number) => Math.min(w * 0.2, 32)
 
+/** How far from a corner its rounding starts. Smaller shapes get smaller corners. */
+const softness = (w: number, h: number) => Math.min(8, Math.min(w, h) * 0.12)
+
+function roundedPolygon(corners: [number, number][], r: number): string {
+  return corners.map(([x, y], i) => {
+    const towards = ([tx, ty]: [number, number]) => {
+      const k = r / Math.hypot(tx - x, ty - y)
+      return `${n(x + (tx - x) * k)} ${n(y + (ty - y) * k)}`
+    }
+    const before = corners[(i + corners.length - 1) % corners.length], after = corners[(i + 1) % corners.length]
+    return `${i ? 'L' : 'M'}${towards(before)}Q${n(x)} ${n(y)} ${towards(after)}`
+  }).join('') + 'Z'
+}
+
 export function shapePath(kind: ShapeKind, { x, y, w, h }: Rect): string {
-  const r = x + w, b = y + h, cx = x + w / 2, cy = y + h / 2
+  const r = x + w, b = y + h, soft = softness(w, h), cx = x + w / 2, cy = y + h / 2
   switch (kind) {
     case 'rect':
-      return `M${n(x)} ${n(y)}H${n(r)}V${n(b)}H${n(x)}Z`
+      return roundedPolygon([[x, y], [r, y], [r, b], [x, b]], soft)
     case 'ellipse':
       return `M${n(x)} ${n(cy)}A${n(w / 2)} ${n(h / 2)} 0 1 1 ${n(r)} ${n(cy)}A${n(w / 2)} ${n(h / 2)} 0 1 1 ${n(x)} ${n(cy)}Z`
     case 'diamond':
-      return `M${n(cx)} ${n(y)}L${n(r)} ${n(cy)}L${n(cx)} ${n(b)}L${n(x)} ${n(cy)}Z`
+      return roundedPolygon([[cx, y], [r, cy], [cx, b], [x, cy]], soft)
     case 'parallelogram': {
       const s = skew(w)
-      return `M${n(x + s)} ${n(y)}H${n(r)}L${n(r - s)} ${n(b)}H${n(x)}Z`
+      return roundedPolygon([[x + s, y], [r, y], [r - s, b], [x, b]], soft)
     }
   }
 }
 
 /** The point on the shape's outline where a connector attaches. */
 export function port(kind: ShapeKind, { x, y, w, h }: Rect, side: Side): Pt {
-  const inset = kind === 'parallelogram' ? skew(w) / 2 : 0
+  // A diamond's tips are rounded off, so its outline starts a little further in.
+  const tip = kind === 'diamond' ? softness(w, h) / 4 / Math.hypot(w / 2, h / 2) : 0
+  const inset = kind === 'parallelogram' ? skew(w) / 2 : tip * w, drop = tip * h
   switch (side) {
-    case 'top': return { x: x + w / 2, y }
-    case 'bottom': return { x: x + w / 2, y: y + h }
+    case 'top': return { x: x + w / 2, y: y + drop }
+    case 'bottom': return { x: x + w / 2, y: y + h - drop }
     case 'left': return { x: x + inset, y: y + h / 2 }
     case 'right': return { x: x + w - inset, y: y + h / 2 }
   }

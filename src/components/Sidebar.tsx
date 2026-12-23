@@ -1,6 +1,7 @@
 import { useRef, useState, type PointerEvent } from 'react'
 import { shapePath } from '../model/geometry'
-import { INK, STROKE } from '../model/scene'
+import { INK } from '../model/color'
+import { STROKE } from '../model/scene'
 import { DEFAULT_SIZE, KINDS, KIND_LABEL, type ShapeKind } from '../model/types'
 import { addShape, addShapeInView, idle, setMode, snapNew, stopEditing, useStore } from '../store'
 import { Icon, ICONS, ShapeIcon } from './icons'

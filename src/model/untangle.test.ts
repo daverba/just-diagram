@@ -1,14 +1,14 @@
 import { beforeAll, describe, expect, it } from 'vitest'
 import { intersects } from './geometry'
 import { setMeasurer } from './text'
-import { DEFAULT_SIZE, KINDS, SIDES, type Connector, type Doc, type Shape, type ShapeKind, type Side } from './types'
+import { DEFAULT_SIZE, KINDS, SHAPE_STYLE, SIDES, type Connector, type Doc, type Shape, type ShapeKind, type Side } from './types'
 import { countTangled, untangle } from './untangle'
 
 beforeAll(() => setMeasurer(s => s.length * 0.5))
 
-const T = { text: '', fontSize: 14, bold: false, align: 'center' as const }
+const T = { text: '', fontSize: 14, bold: false, align: 'center' as const, ...SHAPE_STYLE }
 const S = (id: string, x: number, y: number, kind: ShapeKind = 'rect', w = DEFAULT_SIZE[kind].w, h = DEFAULT_SIZE[kind].h): Shape =>
-  ({ id, kind, x, y, w, h, baseH: h, ...T })
+  ({ id, kind, x, y, w, h, baseW: w, baseH: h, ...T })
 const C = (from: string, fs: Side, to: string, ts: Side, text = ''): Connector =>
   ({ id: `${from}${fs}${to}${ts}`, from: { shape: from, side: fs }, to: { shape: to, side: ts }, heads: 'end', ...T, text })
 const apply = (d: Doc, moves: Map<string, { x: number; y: number }>): Doc =>
@@ -59,6 +59,13 @@ describe('untangle', () => {
     expect([...r.moves.keys()]).toEqual(['1'])
     expect(r.moves.get('1')!.x).toBe(368)
     expect(r.moves.get('1')!.y - 51.5).toBeGreaterThanOrEqual(39)
+  })
+  it('moves shapes off a connector with a loose end', () => {
+    const line = { ...C('a', 'right', 'a', 'left'), to: { x: 700, y: 40 } }
+    const r = untangle({ shapes: [S('a', 0, 0), S('m', 300, 0), S('b', 300, 300)], connectors: [line, C('m', 'bottom', 'b', 'top')] })
+    expect([r.before, r.after]).toEqual([1, 0])
+    const free = { ...line, from: { x: 0, y: 40 } }
+    expect(untangle({ shapes: [S('m', 300, 0)], connectors: [free] })).toMatchObject({ before: 1, after: 0 })
   })
   it('leaves a clean diagram alone', () => {
     expect(untangle({ shapes: [S('a', 0, 0), S('b', 300, 0)], connectors: [C('a', 'right', 'b', 'left')] })).toEqual({ moves: new Map(), before: 0, after: 0 })

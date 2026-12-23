@@ -1,13 +1,14 @@
 import { memo, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
-import { intersects, NORMAL, union } from '../model/geometry'
-import { connectorPoints, endOf, finder, INK, labelPrims, linePrims, shapePrims, STROKE, type Prim } from '../model/scene'
-import { roundedPath, route } from '../model/route'
+import { contains, dist, intersects, NORMAL, shapePath, union } from '../model/geometry'
+import { connectorPoints, DASH, finder, labelPrims, linePrims, pointsBetween, shapePrims, STROKE, type Prim } from '../model/scene'
+import { roundedPath } from '../model/route'
 import { fit, MIN_H, MIN_W } from '../model/text'
-import { SIDES, type Anchor, type Connector, type Pt, type Rect, type Shape } from '../model/types'
+import { isAnchor, shapeOf, SIDES, type Anchor, type Connector, type Pt, type Rect, type Shape } from '../model/types'
 import {
-  addShape, beginGesture, connectTarget, dropConnector, endGesture, hoverPort, idle, pan, patchShapes, portCircle, select, setCanvas, setMode, snapBox, snapNew,
+  addShape, beginGesture, connectTarget, dragItems, dropConnector, endGesture, hoverPort, idle, pan, patchShapes, portCircle, select, setCanvas, setMode, snapBox, snapNew,
   startEditing, stopEditing, toggle, toWorld, useStore, zoomTo,
 } from '../store'
+import { ContextMenu } from './ContextMenu'
 import { ShapePicker } from './ShapePicker'
 import { Ghost } from './Sidebar'
 import { TextEditor } from './TextEditor'
@@ -21,24 +22,31 @@ const GUIDE = '#ff2e7e'
 const HANDLES = [[-1, -1], [0, -1], [1, -1], [1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0]] as const
 const CURSOR = (hx: number, hy: number) => !hx ? 'ns-resize' : !hy ? 'ew-resize' : hx === hy ? 'nwse-resize' : 'nesw-resize'
 
-function Prims({ prims, stroke = INK }: { prims: Prim[]; stroke?: string }) {
+/** `stroke` overrides the lines' own colour. */
+function Prims({ prims, stroke }: { prims: Prim[]; stroke?: string }) {
   return prims.map((p, i) => p.t === 'path'
-    ? <path key={i} d={p.d} fill={p.fill === 'white' ? '#fff' : p.fill === 'bg' ? BG : 'none'} stroke={p.stroke ? stroke : 'none'} strokeWidth={STROKE} strokeLinejoin="round" strokeLinecap="round" />
+    ? <path key={i} d={p.d} fill={p.fill === 'bg' ? BG : p.fill} fillOpacity={p.opacity} opacity={p.ghost ? 0.2 : undefined}
+        stroke={(p.stroke && stroke) ?? p.stroke ?? 'none'} strokeDasharray={p.dashed ? DASH.join(' ') : undefined} strokeWidth={STROKE} strokeLinejoin="round" strokeLinecap="round" />
     : (
-      <text key={i} fontSize={p.size} fontWeight={p.bold ? 700 : 400} textAnchor={p.anchor} fill={INK}>
+      <text key={i} fontSize={p.size} fontWeight={p.bold ? 700 : 400} textAnchor={p.anchor} fill={p.color}>
         {p.lines.map((l, j) => <tspan key={j} x={l.x} y={l.y}>{l.s}</tspan>)}
       </text>
     ))
 }
 
 const ShapeView = memo(({ shape, editing }: { shape: Shape; editing: boolean }) => (
-  <g data-id={shape.id} className="item"><Prims prims={shapePrims(shape, !editing)} /></g>
+  <g data-id={shape.id} className="item">
+    {shape.fillMode === 'none' && <path d={shapePath(shape.kind, shape)} fill="transparent" />}
+    <Prims prims={shapePrims(shape, !editing)} />
+  </g>
 ))
 
 const LineView = memo(({ c, pts, selected, z }: { c: Connector; pts: Pt[]; selected: boolean; z: number }) => (
   <g data-id={c.id} className="item">
     <path d={roundedPath(pts)} fill="none" stroke="transparent" strokeWidth={Math.max(STROKE, 14 / z)} />
-    <Prims prims={linePrims(pts, c.heads)} stroke={selected ? ACCENT : INK} />
+    {/* A halo, so the connector's own colour stays visible while it is being changed. */}
+    {selected && <path d={roundedPath(pts)} fill="none" stroke={ACCENT} strokeOpacity={0.3} strokeWidth={STROKE + 6 / z} strokeLinejoin="round" />}
+    <Prims prims={linePrims(pts, c.heads, c)} />
   </g>
 ))
 
@@ -54,13 +62,15 @@ export function resize(s: Shape, hx: number, hy: number, dx: number, dy: number,
     w = s.w * k
     h = s.h * k
   }
-  const next = fit({ ...s, w, h, baseH: hy || keepRatio ? h : s.baseH })
+  const next = fit({ ...s, baseW: hx || keepRatio ? w : s.baseW, baseH: hy || keepRatio ? h : s.baseH })
   return {
-    w: next.w, h: next.h, baseH: next.baseH,
+    w: next.w, h: next.h, baseW: next.baseW, baseH: next.baseH,
     x: hx < 0 ? s.x + s.w - next.w : hx ? s.x : s.x + (s.w - next.w) / 2,
     y: hy < 0 ? s.y + s.h - next.h : hy ? s.y : s.y + (s.h - next.h) / 2,
   }
 }
+
+const MAC = /Mac|iP/.test(navigator.platform)
 
 type Drag = (e: PointerEvent, moved: boolean) => void
 
@@ -148,17 +158,19 @@ export function Canvas() {
       setPanning(true)
       return track(e, m => { pan(m.clientX - last.x, m.clientY - last.y); last = { x: m.clientX, y: m.clientY } }, () => setPanning(false))
     }
-    if (e.button !== 0) return
+    // Ctrl + click is a right click on a Mac.
+    if (e.button !== 0 || (MAC && e.ctrlKey)) return
     const p = toWorld(e.clientX, e.clientY)
     if (mode.type === 'placing') return addShape(mode.kind, snapNew(mode.kind, e.clientX, e.clientY, !e.metaKey && !e.ctrlKey).center)
     if (mode.type === 'picking') return idle()
     if (mode.type === 'connecting') return dropConnector(p)
 
-    const hit = (e.target as Element).closest<SVGElement>('[data-port],[data-handle],[data-id]')
+    const hit = (e.target as Element).closest<SVGElement>('[data-end],[data-port],[data-handle],[data-id]')
+    if (hit?.dataset.end) return pull(e, selection[0], hit.dataset.end as 'from' | 'to')
     if (hit?.dataset.port && hover) {
-      const from = hover
+      const fixed = hover
       setHover(null)
-      setMode({ type: 'connecting', from, at: p, target: null })
+      setMode({ type: 'connecting', fixed, at: p, target: null })
       // Dragging from circle to circle works too, besides clicking each one.
       return track(e, () => {}, (u, moved) => { if (moved) dropConnector(toWorld(u.clientX, u.clientY)) })
     }
@@ -181,10 +193,24 @@ export function Canvas() {
       const box = { x: Math.min(p.x, q.x), y: Math.min(p.y, q.y), w: Math.abs(p.x - q.x), h: Math.abs(p.y - q.y) }
       setMarquee(box)
       const shapes = doc.shapes.filter(s => intersects(s, box)).map(s => s.id)
-      // A connector joins the selection when both of its shapes do.
-      const lines = doc.connectors.filter(c => shapes.includes(c.from.shape) && shapes.includes(c.to.shape)).map(c => c.id)
+      // A connector joins the selection when both of its ends do.
+      const lines = doc.connectors.filter(c => [c.from, c.to].every(e => isAnchor(e) ? shapes.includes(e.shape) : contains(box, e))).map(c => c.id)
       select([...new Set([...before, ...shapes, ...lines])])
     }, () => setMarquee(null))
+  }
+
+  /** Drags one end of a connector somewhere else. */
+  const pull = (e: ReactPointerEvent, id: string, end: 'from' | 'to') => {
+    const c = doc.connectors.find(c => c.id === id)
+    if (!c) return
+    let pulling = false
+    track(e, m => {
+      const at = toWorld(m.clientX, m.clientY), fixed = end === 'from' ? c.to : c.from
+      if (pulling && useStore.getState().mode.type !== 'connecting') return
+      pulling = true
+      setHover(null)
+      setMode({ type: 'connecting', fixed, edit: { id, end }, at, target: connectTarget(at, fixed) })
+    }, u => { if (pulling) dropConnector(toWorld(u.clientX, u.clientY)) })
   }
 
   const press = (e: ReactPointerEvent, id: string, p: Pt) => {
@@ -192,16 +218,23 @@ export function Canvas() {
     const already = selection.includes(id)
     const ids = already ? selection : [id]
     if (!already) select(ids)
+    const line = lines.find(l => l.c.id === id)
+    if (line && ids.length === 1) {
+      // Grabbing a connector by its tip moves that end, even before it is selected.
+      if (dist(p, line.pts[line.pts.length - 1]) < 10 / z) return pull(e, id, 'to')
+      if (dist(p, line.pts[0]) < 10 / z) return pull(e, id, 'from')
+    }
+    const loose = doc.connectors.filter(c => ids.includes(c.id) && !(isAnchor(c.from) && isAnchor(c.to)))
     const moving = doc.shapes.filter(s => ids.includes(s.id))
     const box = union(moving), movingIds = new Set(ids)
     beginGesture()
     track(e, m => {
-      if (!box) return
+      if (!box && !loose.length) return
       const q = toWorld(m.clientX, m.clientY)
       if (!useStore.getState().dragging) { setHover(null); useStore.setState({ dragging: true }) }
       const dx = q.x - p.x, dy = q.y - p.y
-      const d = snapBox({ ...box, x: box.x + dx, y: box.y + dy }, movingIds, !m.metaKey && !m.ctrlKey)
-      patchShapes(new Map(moving.map(s => [s.id, { x: s.x + dx + d.x, y: s.y + dy + d.y }])))
+      const d = box ? snapBox({ ...box, x: box.x + dx, y: box.y + dy }, movingIds, !m.metaKey && !m.ctrlKey) : { x: 0, y: 0 }
+      dragItems(moving, loose, dx + d.x, dy + d.y)
     }, (_, moved) => {
       endGesture()
       if (!moved && already && selection.length > 1) select([id])
@@ -211,7 +244,7 @@ export function Canvas() {
   const onPointerMove = (e: ReactPointerEvent) => {
     const p = toWorld(e.clientX, e.clientY)
     if (mode.type === 'placing') setPointer(snapNew(mode.kind, e.clientX, e.clientY, !e.metaKey && !e.ctrlKey).client)
-    if (mode.type === 'connecting') setMode({ ...mode, at: p, target: connectTarget(p, mode.from) })
+    if (mode.type === 'connecting') setMode({ ...mode, at: p, target: connectTarget(p, mode.fixed) })
     else if (mode.type === 'idle' && !e.buttons && !space) {
       const next = hoverPort(p, hover)
       if (next?.shape !== hover?.shape || next?.side !== hover?.side) setHover(next)
@@ -221,6 +254,23 @@ export function Canvas() {
   const onDoubleClick = (e: React.MouseEvent) => {
     const id = (e.target as Element).closest<SVGElement>('[data-id]')?.dataset.id
     if (id && mode.type === 'idle' && !space) startEditing(id)
+  }
+
+  const onContextMenu = (e: React.MouseEvent) => {
+    e.preventDefault()
+    stopEditing()
+    if (mode.type !== 'idle' && mode.type !== 'menu') return idle()
+    const id = (e.target as Element).closest<SVGElement>('[data-id]')?.dataset.id
+    // Handles and circles belong to the selected item.
+    const own = !id && !!(e.target as Element).closest('[data-handle],[data-end]')
+    if (id && !selection.includes(id)) select([id])
+    else if (!id && !own) select([])
+    setHover(null)
+    const chosen = id && !selection.includes(id) ? [id] : id || own ? selection : []
+    setMode({
+      type: 'menu', at: toWorld(e.clientX, e.clientY),
+      on: !chosen.length ? 'canvas' : doc.shapes.some(s => chosen.includes(s.id)) ? 'shape' : 'connector',
+    })
   }
 
   // What is drawn: the document, or shapes on their way to their new places.
@@ -240,10 +290,15 @@ export function Canvas() {
 
   let draft: Prim[] = []
   if (mode.type === 'connecting' || mode.type === 'picking') {
-    const a = find(mode.from), target = mode.type === 'connecting' ? mode.target : null
-    const b = target && find(target)
-    if (a) draft = linePrims(route(endOf(a, mode.from.side), b ? endOf(b, target.side) : { p: mode.at }), 'end')
+    const { fixed, edit } = mode, moving = (mode.type === 'connecting' && mode.target) || mode.at
+    const pts = edit?.end === 'from' ? pointsBetween(moving, fixed, find) : pointsBetween(fixed, moving, find)
+    const heads = edit ? doc.connectors.find(c => c.id === edit.id)?.heads : undefined
+    if (pts) draft = linePrims(pts, heads ?? 'end')
   }
+  // While an end is dragged, only the draft is shown.
+  const pulled = (mode.type === 'connecting' || mode.type === 'picking') && mode.edit?.id
+  const visible = pulled ? lines.filter(l => l.c.id !== pulled) : lines
+  const ends = mode.type === 'idle' && !editing && !tween && selection.length === 1 ? lines.find(l => l.c.id === selection[0]) : undefined
 
   // Idle: only the hovered edge's circle. Connecting: all four of the shape under the pointer.
   const ports: { s: Shape; side: Anchor['side']; on: boolean }[] = []
@@ -252,7 +307,7 @@ export function Canvas() {
     if (s) ports.push({ s, side: hover.side, on: false })
   } else if (mode.type === 'connecting' && mode.target) {
     const s = find(mode.target)
-    if (s) for (const side of SIDES) if (s.id !== mode.from.shape || side !== mode.from.side) ports.push({ s, side, on: side === mode.target.side })
+    if (s) for (const side of SIDES) if (s.id !== shapeOf(mode.fixed) || side !== (mode.fixed as Anchor).side) ports.push({ s, side, on: side === mode.target.side })
   }
 
   const cursor = panning ? 'grabbing' : space ? 'grab' : mode.type === 'placing' || mode.type === 'connecting' ? 'crosshair' : undefined
@@ -260,12 +315,12 @@ export function Canvas() {
   return (
     <main className="canvas">
       <svg ref={svg} role="application" aria-label="Diagram canvas" style={{ cursor }} className={cursor && 'force-cursor'}
-        onPointerDown={onPointerDown} onPointerMove={onPointerMove} onDoubleClick={onDoubleClick}
+        onPointerDown={onPointerDown} onPointerMove={onPointerMove} onDoubleClick={onDoubleClick} onContextMenu={onContextMenu}
         onPointerLeave={() => { setPointer(null); setHover(null) }}>
         <g transform={`translate(${view.x} ${view.y}) scale(${z})`}>
           {shown.shapes.map(s => <ShapeView key={s.id} shape={s} editing={editing === s.id} />)}
-          {lines.map(({ c, pts }) => <LineView key={c.id} c={c} pts={pts} z={z} selected={selection.includes(c.id)} />)}
-          {lines.map(({ c, pts }) => c.text && editing !== c.id && <LabelView key={c.id} c={c} pts={pts} />)}
+          {visible.map(({ c, pts }) => <LineView key={c.id} c={c} pts={pts} z={z} selected={selection.includes(c.id)} />)}
+          {visible.map(({ c, pts }) => c.text && editing !== c.id && <LabelView key={c.id} c={c} pts={pts} />)}
 
           <g className="overlay" fill="none" stroke={ACCENT} strokeWidth={1.5 / z}>
             {shown.shapes.filter(s => selection.includes(s.id)).map(s => <rect key={s.id} x={s.x} y={s.y} width={s.w} height={s.h} />)}
@@ -294,13 +349,24 @@ export function Canvas() {
               </g>
             )
           })}
+
+          {ends && (['from', 'to'] as const).map(end => {
+            const p = end === 'from' ? ends.pts[0] : ends.pts[ends.pts.length - 1]
+            return (
+              <g key={end} data-end={end} className="end">
+                <circle cx={p.x} cy={p.y} r={10 / z} fill="transparent" />
+                <circle cx={p.x} cy={p.y} r={4.5 / z} fill="#fff" stroke={ACCENT} strokeWidth={1.5 / z} />
+              </g>
+            )
+          })}
         </g>
       </svg>
-      {!doc.shapes.length && mode.type === 'idle' && <p className="hint">Drag a shape here, or click one and then click the canvas</p>}
+      {!doc.shapes.length && !doc.connectors.length && mode.type === 'idle' && <p className="hint">Drag a shape here, or click one and then click the canvas</p>}
       <Toasts />
       <TextEditor />
       <Toolbar />
       <ShapePicker />
+      <ContextMenu />
       <ViewControls />
       {mode.type === 'placing' && pointer && <Ghost kind={mode.kind} {...pointer} />}
     </main>

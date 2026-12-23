@@ -8,6 +8,8 @@ export const BASELINE = 1.088
 export const LABEL_MAX_W = 180
 export const MIN_W = 48
 export const MIN_H = 32
+/** Shapes widen by themselves to keep a long word whole, up to this width. */
+export const MAX_AUTO_W = 320
 
 /** Returns the width of `s` at 1px font size. */
 export type Measurer = (s: string, bold: boolean) => number
@@ -71,13 +73,21 @@ function layout(t: TextProps, maxW: number): Layout {
 export const shapeLayout = (s: Shape) => layout(s, innerWidth(s.kind, s.w) - 1)
 export const labelLayout = (t: TextProps) => layout(t, LABEL_MAX_W - 1)
 
-/** Grows a shape so that its text always fits inside the outline. */
+/** Grows a shape so that its text fits inside the outline: wider for a long word, then taller. */
 export function fit(shape: Shape): Shape {
   let widest = 0
   for (const g of new Set(graphemes(shape.text))) {
     if (g.trim()) widest = Math.max(widest, measurer(g, shape.bold) * shape.fontSize)
   }
-  const w = Math.max(shape.w, MIN_W, widest ? widthFor(shape.kind, widest + 2) : 0)
+  let word = 0
+  for (const tok of shape.text.match(TOKENS) ?? []) {
+    if (tok.trim()) word = Math.max(word, measurer(tok, shape.bold) * shape.fontSize)
+  }
+  const w = Math.max(
+    shape.baseW, MIN_W,
+    widest ? widthFor(shape.kind, widest + 2) : 0,
+    word ? Math.min(MAX_AUTO_W, widthFor(shape.kind, word + 2)) : 0,
+  )
   const sized = { ...shape, w }
   const textH = shapeLayout(sized).h
   const h = Math.max(shape.baseH, MIN_H, textH ? heightFor(shape.kind, textH) : 0)

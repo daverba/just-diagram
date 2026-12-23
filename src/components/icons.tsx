@@ -12,15 +12,19 @@ export function ShapeIcon({ kind }: { kind: ShapeKind }) {
   )
 }
 
-export function Icon({ d }: { d: string }) {
+export function Icon({ d, dashed }: { d: string; dashed?: boolean }) {
   return (
     <svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true">
-      <path d={d} fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+      <path d={d} fill="none" stroke="currentColor" strokeWidth="1.6" strokeDasharray={dashed ? '2.4 3.4' : undefined} strokeLinecap="round" strokeLinejoin="round" />
     </svg>
   )
 }
 
 export const ICONS = {
+  fill: 'M4 3.5h12v13H4zM7 6.5h6v7H7zM8.5 7v6M10 7v6M11.5 7v6',
+  square: 'M4 3.5h12v13H4z',
+  line: 'M4 16 16 4',
+  none: 'M10 3a7 7 0 1 1 0 14a7 7 0 0 1 0-14ZM5.2 14.8l9.6-9.6',
   left: 'M3 5h14M3 10h8M3 15h11',
   center: 'M3 5h14M6 10h8M4.5 15h11',
   right: 'M3 5h14M9 10h8M6 15h11',

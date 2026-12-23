@@ -15,6 +15,7 @@ export function useShortcuts() {
       const run = (fn: () => void) => { e.preventDefault(); fn() }
 
       if (e.metaKey || e.ctrlKey) {
+        if (mode.type === 'menu') idle()
         // e.code, so shortcuts also work on non-Latin keyboard layouts.
         switch (e.code) {
           case 'KeyZ': return run(e.shiftKey ? redo : undo)
@@ -22,7 +23,7 @@ export function useShortcuts() {
           case 'KeyA': return run(selectAll)
           case 'KeyC': return run(copy)
           case 'KeyX': return run(cut)
-          case 'KeyV': return run(paste)
+          case 'KeyV': return run(() => paste())
           case 'KeyD': return run(duplicate)
           case 'Equal': return run(() => zoomTo(view.z * 1.25))
           case 'Minus': return run(() => zoomTo(view.z / 1.25))
@@ -31,7 +32,7 @@ export function useShortcuts() {
         return
       }
       if (e.key === 'Escape') return mode.type === 'idle' ? select([]) : idle()
-      if (e.key === 'Delete' || e.key === 'Backspace') return run(removeSelection)
+      if (e.key === 'Delete' || e.key === 'Backspace') return run(() => { idle(); removeSelection() })
       if (e.shiftKey && e.code === 'Digit1') return run(zoomToFit)
       if ((e.target as Element).closest?.('button')) return
       if (ARROWS[e.key]) {

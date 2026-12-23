@@ -1,5 +1,5 @@
 import { FONT } from './model/text'
-import { INK, STROKE, scene, type Prim } from './model/scene'
+import { DASH, STROKE, scene, type Prim } from './model/scene'
 import type { Doc, Rect } from './model/types'
 
 const PAD = 32
@@ -64,8 +64,8 @@ export async function toSvg(doc: Doc): Promise<string | null> {
   if (!bounds) return null
   const f = frame(bounds)
   const body = prims.map(p => p.t === 'path'
-    ? `<path d="${p.d}" fill="${p.fill === 'none' ? 'none' : '#fff'}"${p.stroke ? ` stroke="${INK}" stroke-width="${STROKE}" stroke-linejoin="round" stroke-linecap="round"` : ''}/>`
-    : `<text font-size="${p.size}" font-weight="${p.bold ? 700 : 400}" text-anchor="${p.anchor}" fill="${INK}">${p.lines
+    ? `<path d="${p.d}" fill="${p.fill === 'bg' ? '#fff' : p.fill}"${p.opacity ? ` fill-opacity="${p.opacity}"` : ''}${p.stroke ? ` stroke="${p.stroke}" stroke-width="${STROKE}" stroke-linejoin="round" stroke-linecap="round"${p.dashed ? ` stroke-dasharray="${DASH.join(' ')}"` : ''}` : ''}/>`
+    : `<text font-size="${p.size}" font-weight="${p.bold ? 700 : 400}" text-anchor="${p.anchor}" fill="${p.color}">${p.lines
       .map(l => `<tspan x="${l.x.toFixed(2)}" y="${l.y.toFixed(2)}">${escape(l.s)}</tspan>`).join('')}</text>`).join('\n')
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${f.w}" height="${f.h}" viewBox="${f.x} ${f.y} ${f.w} ${f.h}" font-family="'${FONT}', sans-serif">
 <style>${await fontCss(prims)}text{white-space:pre}</style>
@@ -96,16 +96,24 @@ export function toCanvas(doc: Doc): HTMLCanvasElement | null {
   c.fillStyle = '#fff'
   c.fillRect(0, 0, el.width, el.height)
   c.setTransform(k, 0, 0, k, -f.x * k, -f.y * k)
-  c.strokeStyle = INK
   c.lineWidth = STROKE
   c.lineJoin = c.lineCap = 'round'
   for (const p of prims) {
     if (p.t === 'path') {
       const path = new Path2D(p.d)
-      if (p.fill !== 'none') { c.fillStyle = '#fff'; c.fill(path) }
-      if (p.stroke) c.stroke(path)
+      if (p.fill !== 'none') {
+        c.globalAlpha = p.opacity ?? 1
+        c.fillStyle = p.fill === 'bg' ? '#fff' : p.fill
+        c.fill(path)
+        c.globalAlpha = 1
+      }
+      if (p.stroke) {
+        c.strokeStyle = p.stroke
+        c.setLineDash(p.dashed ? DASH : [])
+        c.stroke(path)
+      }
     } else {
-      c.fillStyle = INK
+      c.fillStyle = p.color
       c.font = `${p.bold ? 700 : 400} ${p.size}px "${FONT}", sans-serif`
       c.textAlign = p.anchor === 'middle' ? 'center' : p.anchor === 'start' ? 'left' : 'right'
       for (const l of p.lines) c.fillText(l.s, l.x, l.y)

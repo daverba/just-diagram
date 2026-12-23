@@ -1,8 +1,8 @@
 import { beforeAll, describe, expect, it } from 'vitest'
-import { heightFor, innerWidth, port, widthFor } from './geometry'
+import { heightFor, innerWidth, port, shapePath, widthFor } from './geometry'
 import { arrivalSide, labelPoint, route, type End } from './route'
 import { fit, setMeasurer, shapeLayout, wrap } from './text'
-import { DEFAULT_SIZE, KINDS, SIDES, type Pt, type Rect, type Shape, type ShapeKind, type Side } from './types'
+import { DEFAULT_SIZE, KINDS, SHAPE_STYLE, SIDES, type Pt, type Rect, type Shape, type ShapeKind, type Side } from './types'
 
 // Every character is half an em wide.
 beforeAll(() => setMeasurer(s => s.length * 0.5))
@@ -10,7 +10,7 @@ const width = (s: string) => s.length
 
 const shape = (kind: ShapeKind, over: Partial<Shape> = {}): Shape => {
   const { w, h } = DEFAULT_SIZE[kind]
-  return { id: 'a', kind, x: 0, y: 0, w, h, baseH: h, text: '', fontSize: 16, bold: false, align: 'center', ...over }
+  return { id: 'a', kind, x: 0, y: 0, w, h, baseW: w, baseH: h, text: '', fontSize: 16, bold: false, align: 'center', ...SHAPE_STYLE, ...over }
 }
 
 describe('wrap', () => {
@@ -43,12 +43,32 @@ describe('fit', () => {
     expect(fit({ ...fit(shape('rect', { text: long })), text: '' }).h).toBe(80)
   })
   it.each(KINDS)('widens a %s that is narrower than one character', kind => {
-    const s = fit(shape(kind, { text: 'W', fontSize: 64, w: 48 }))
+    const s = fit(shape(kind, { text: 'W', fontSize: 64, w: 48, baseW: 48 }))
     expect(innerWidth(kind, s.w)).toBeGreaterThanOrEqual(32)
+  })
+  it.each(KINDS)('widens a %s just enough to keep a long word whole', kind => {
+    const s = fit(shape(kind, { text: 'an Authentication-step', fontSize: 20 }))
+    expect(shapeLayout(s).lines).toContain('Authentication-')
+    expect(s.w).toBeGreaterThan(DEFAULT_SIZE[kind].w)
+    expect(fit({ ...s, text: 'ok' }).w).toBe(DEFAULT_SIZE[kind].w)
+  })
+  it('stops widening at the limit and splits the word instead', () => {
+    const s = fit(shape('rect', { text: 'https://example.com/' + 'x'.repeat(200) }))
+    expect(s.w).toBe(320)
+    expect(shapeLayout(s).lines.length).toBeGreaterThan(1)
+    expect(fit(shape('rect', { text: 'x'.repeat(200), w: 500, baseW: 500 })).w).toBe(500)
   })
   it.each(KINDS)('widthFor inverts innerWidth for %s', kind => {
     for (const w of [10, 40, 83, 84, 85, 200]) expect(innerWidth(kind, widthFor(kind, w))).toBeCloseTo(w)
   })
+})
+
+it('puts the connection points of a diamond on its rounded tips', () => {
+  const r = { x: 0, y: 0, w: 180, h: 120 }
+  // The right tip is the curve "L start Q corner end"; its middle is where the outline is.
+  const [sx, , qx, , ex] = shapePath('diamond', r).split('L')[1].match(/[\d.]+/g)!.map(Number)
+  expect(port('diamond', r, 'right').x).toBeCloseTo((sx + 2 * qx + ex) / 4, 1)
+  expect(port('diamond', r, 'right').y).toBe(60)
 })
 
 describe('route', () => {

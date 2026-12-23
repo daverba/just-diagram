@@ -1,6 +1,9 @@
 import { beforeEach, describe, expect, it } from 'vitest'
+import { INK, isHex, outlineFor, PALETTE, textOn } from './model/color'
+import { scene } from './model/scene'
 import { intersects } from './model/geometry'
 import { setMeasurer } from './model/text'
+import { shapeOf } from './model/types'
 import * as st from './store'
 
 const get = st.useStore.getState
@@ -71,7 +74,7 @@ describe('connectors', () => {
   })
   it('connect on a target, open the picker on empty canvas, cancel on their own shape', () => {
     const from = { shape: shapes()[0].id, side: 'right' as const }
-    const draw = () => st.setMode({ type: 'connecting', from, at: { x: 0, y: 0 }, target: null })
+    const draw = () => st.setMode({ type: 'connecting', fixed: from, at: { x: 0, y: 0 }, target: null })
     draw(); st.dropConnector({ x: 290, y: 0 })
     expect(lines()[0].to).toEqual({ shape: shapes()[1].id, side: 'left' })
     draw(); st.dropConnector({ x: 0, y: 0 })
@@ -93,11 +96,97 @@ it('growing with text keeps the centre in place', () => {
   expect([s.x + s.w / 2, s.y + s.h / 2]).toEqual([0, 0])
 })
 
+describe('connector ends', () => {
+  const pull = (end: 'from' | 'to', at: { x: number; y: number }) => {
+    const c = lines()[0]
+    st.setMode({ type: 'connecting', fixed: end === 'to' ? c.from : c.to, edit: { id: c.id, end }, at, target: null })
+    st.dropConnector(at)
+  }
+  it('move to another shape, keeping everything else, as one undo step', () => {
+    st.addShape('rect', { x: 0, y: 400 }); link(); st.setHeads([lines()[0].id], 'both')
+    const { id, from } = lines()[0]
+    pull('to', { x: 0, y: 345 })
+    expect(lines()).toHaveLength(1)
+    expect(lines()[0]).toMatchObject({ id, from, heads: 'both', to: { shape: shapes()[2].id, side: 'top' } })
+    st.undo(); expect(shapeOf(lines()[0].to)).toBe(shapes()[1].id)
+    pull('from', { x: 0, y: 345 })
+    expect(shapeOf(lines()[0].from)).toBe(shapes()[2].id)
+  })
+  it('stay loose when asked, then move freely and attach again', () => {
+    link(); pull('to', { x: 200, y: 300 })
+    expect(get().mode.type).toBe('picking')
+    st.leaveLoose()
+    expect(lines()[0].to).toEqual({ x: 200, y: 300 })
+    pull('to', { x: 250, y: 310 })
+    expect(get().mode.type).toBe('idle')
+    expect(lines()[0].to).toEqual({ x: 250, y: 310 })
+    expect(st.parseDoc(JSON.stringify(get().doc))).toEqual(get().doc)
+    pull('to', { x: 290, y: 0 })
+    expect(shapeOf(lines()[0].to)).toBe(shapes()[1].id)
+  })
+  it('can both be loose, and move, copy and survive deleting shapes', () => {
+    link(); pull('to', { x: 200, y: 300 }); st.leaveLoose(); pull('from', { x: -200, y: 300 }); st.leaveLoose()
+    st.select(shapes().map(s => s.id)); st.removeSelection()
+    expect(lines()).toHaveLength(1)
+    st.select([lines()[0].id]); st.nudge(10, 0); st.duplicate()
+    expect(lines().map(c => c.to)).toEqual([{ x: 210, y: 300 }, { x: 234, y: 324 }])
+  })
+  it('create a connected shape from the picker', () => {
+    link(); pull('from', { x: 0, y: 400 }); st.connectToNew('rect')
+    expect([shapes().length, lines().length]).toEqual([3, 1])
+    expect(shapeOf(lines()[0].from)).toBe(shapes()[2].id)
+  })
+})
+
+it('brings shapes to the front and back', () => {
+  const [a, b] = shapes().map(s => s.id)
+  st.select([a]); st.restack('front'); expect(shapes().map(s => s.id)).toEqual([b, a])
+  st.restack('front'); expect(get().past).toHaveLength(3)
+  st.restack('back'); expect(shapes().map(s => s.id)).toEqual([a, b])
+})
+
+it('pastes centred on a point', () => {
+  st.select([shapes()[0].id]); st.copy(); st.paste({ x: 1000, y: 500 })
+  expect([shapes()[2].x + 80, shapes()[2].y + 40]).toEqual([1000, 500])
+})
+
+describe('colours', () => {
+  it('give a filled shape a darker outline of the same hue', () => {
+    expect(outlineFor('#ffffff')).toBe(INK)
+    expect(outlineFor('#1e1e1e')).toBe(INK)
+    for (const [, hex] of PALETTE) {
+      const o = outlineFor(hex)
+      expect(isHex(o)).toBe(true)
+      expect(parseInt(o.slice(1, 3), 16)).toBeLessThanOrEqual(parseInt(hex.slice(1, 3), 16))
+    }
+  })
+  it('switch text to white on dark fills', () => {
+    expect(['#1e1e1e', '#757575', '#7f52f6'].map(textOn)).toEqual(['#ffffff', '#ffffff', '#ffffff'])
+    expect(['#ffffff', '#f7cb5d', '#83d27f', '#c9e4fc'].map(textOn)).toEqual([INK, INK, INK, INK])
+  })
+  it('are applied to the selection and undone in one step', () => {
+    link(); st.selectAll()
+    st.restyle(() => ({ fill: '#e05634' }), () => ({ strokeStyle: 'dashed' }))
+    expect(shapes().map(s => s.fill)).toEqual(['#e05634', '#e05634'])
+    expect(lines()[0].strokeStyle).toBe('dashed')
+    st.undo(); expect(shapes()[0].fill).toBe('#ffffff')
+  })
+  it('get defaults in diagrams saved earlier, and reject anything that is not a colour', () => {
+    const { fill, fillMode, stroke, strokeStyle, ...old } = shapes()[0]
+    expect(st.parseDoc(JSON.stringify({ shapes: [old], connectors: [] }))!.shapes[0]).toMatchObject({ fill, fillMode, stroke, strokeStyle })
+    expect(st.parseDoc(JSON.stringify({ shapes: [{ ...old, fill: '"/><script>' }], connectors: [] }))!.shapes).toEqual([])
+  })
+  it('leave invisible lines and outlines out of exports', () => {
+    link(); st.select([lines()[0].id]); st.restyle(null, () => ({ strokeStyle: 'none' }))
+    expect(scene(get().doc).prims).toHaveLength(2)
+  })
+})
+
 describe('copy and paste', () => {
   it('copies connectors between copied shapes with new ids', () => {
     link(); st.selectAll(); st.copy(); st.paste()
     expect(shapes()).toHaveLength(4)
-    expect(lines()[1].from.shape).toBe(shapes()[2].id)
+    expect(shapeOf(lines()[1].from)).toBe(shapes()[2].id)
     expect(new Set(shapes().map(s => s.id)).size).toBe(4)
   })
 })

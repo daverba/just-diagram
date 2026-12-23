@@ -5,7 +5,7 @@ import { notify, stopEditing, untangleDiagram, useStore } from '../store'
 
 export function TopBar() {
   const [open, setOpen] = useState(false)
-  const empty = useStore(s => s.doc.shapes.length === 0)
+  const empty = useStore(s => s.doc.shapes.length + s.doc.connectors.length === 0)
   const untangling = useStore(s => s.untangling)
   const root = useRef<HTMLDivElement>(null)
 

@@ -1,7 +1,7 @@
 import { useLayoutEffect, useRef } from 'react'
 import { innerWidth } from '../model/geometry'
 import { labelPoint } from '../model/route'
-import { connectorPoints, finder } from '../model/scene'
+import { connectorPoints, finder, textColor } from '../model/scene'
 import { LABEL_MAX_W, labelLayout, LINE_HEIGHT } from '../model/text'
 import { patchText, stopEditing, useStore } from '../store'
 
@@ -41,7 +41,7 @@ export function TextEditor() {
       <textarea ref={ref} value={item.text} rows={1} spellCheck={false}
         className={connector ? 'label' : undefined}
         aria-label={connector ? 'Connector text' : 'Shape text'}
-        style={{ width: w, fontSize: item.fontSize, fontWeight: item.bold ? 700 : 400, textAlign: item.align, lineHeight: LINE_HEIGHT }}
+        style={{ width: w, fontSize: item.fontSize, fontWeight: item.bold ? 700 : 400, textAlign: item.align, color: shape && textColor(shape), lineHeight: LINE_HEIGHT }}
         onChange={e => patchText([item.id], { text: e.target.value })}
         onBlur={stopEditing}
         onKeyDown={e => {

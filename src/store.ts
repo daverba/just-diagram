@@ -1,12 +1,13 @@
 import { create } from 'zustand'
+import { isHex } from './model/color'
 import { contains, dist, intersects, port, union } from './model/geometry'
-import { connectorPoints, endOf, finder, labelRect, scene } from './model/scene'
-import { arrivalSide, labelPoint, route } from './model/route'
+import { connectorPoints, finder, labelRect, pointsBetween, scene } from './model/scene'
+import { arrivalSide, labelPoint } from './model/route'
 import { snap, type Guide } from './model/snap'
 import { fit, resetLayouts } from './model/text'
 import { untangle } from './model/untangle'
 import {
-  DEFAULT_SIZE, SIDES, type Anchor, type Connector, type Doc, type Heads, type Pt, type Rect, type Shape, type ShapeKind, type Side, type TextProps,
+  DEFAULT_SIZE, isAnchor, LINE_STYLE, SHAPE_STYLE, shapeOf, SIDES, type Anchor, type Connector, type ConnectorEnd, type Doc, type Heads, type Pt, type Rect, type Shape, type ShapeKind, type Side, type TextProps,
 } from './model/types'
 
 export interface View { x: number; y: number; z: number }
@@ -14,8 +15,12 @@ export interface View { x: number; y: number; z: number }
 export type Mode =
   | { type: 'idle' }
   | { type: 'placing'; kind: ShapeKind }
-  | { type: 'connecting'; from: Anchor; at: Pt; target: Anchor | null }
-  | { type: 'picking'; from: Anchor; at: Pt }
+  | { type: 'connecting'; at: Pt; target: Anchor | null } & Pull
+  | { type: 'picking'; at: Pt } & Pull
+  | { type: 'menu'; at: Pt; on: 'shape' | 'connector' | 'canvas' }
+
+/** A connector being pulled: a new one, or an end of the existing connector in `edit`. */
+export interface Pull { fixed: ConnectorEnd; edit?: { id: string; end: 'from' | 'to' } }
 
 export interface Toast {
   id: number
@@ -114,7 +119,7 @@ export const selectAll = () =>
 
 function makeShape(kind: ShapeKind, topLeft: Pt): Shape {
   const { w, h } = DEFAULT_SIZE[kind]
-  return { id: uid(), kind, ...topLeft, w, h, baseH: h, ...TEXT_DEFAULTS }
+  return { id: uid(), kind, ...topLeft, w, h, baseW: w, baseH: h, ...TEXT_DEFAULTS, ...SHAPE_STYLE }
 }
 
 export function addShape(kind: ShapeKind, center: Pt) {
@@ -168,10 +173,37 @@ export function patchShapes(next: Map<string, Partial<Shape>>) {
   change(d => ({ ...d, shapes: d.shapes.map(s => next.has(s.id) ? { ...s, ...next.get(s.id) } : s) }))
 }
 
+/** Moves the loose ends of a connector; attached ends follow their shapes. */
+const shiftLoose = (c: Connector, dx: number, dy: number): Connector => {
+  const shift = (e: ConnectorEnd) => isAnchor(e) ? e : { x: e.x + dx, y: e.y + dy }
+  return isAnchor(c.from) && isAnchor(c.to) ? c : { ...c, from: shift(c.from), to: shift(c.to) }
+}
+
+/** Places dragged items at an offset from where they started. */
+export function dragItems(shapes: Shape[], lines: Connector[], dx: number, dy: number) {
+  const s = new Map(shapes.map(s => [s.id, s])), l = new Map(lines.map(c => [c.id, c]))
+  change(d => ({
+    shapes: d.shapes.map(i => { const o = s.get(i.id); return o ? { ...i, x: o.x + dx, y: o.y + dy } : i }),
+    connectors: d.connectors.map(i => { const o = l.get(i.id); return o ? shiftLoose(o, dx, dy) : i }),
+  }))
+}
+
+/** Changes what is drawn on top. Relative order within the selection stays. */
+export function restack(to: 'front' | 'back') {
+  const ids = new Set(get().selection)
+  change(d => {
+    const chosen = d.shapes.filter(s => ids.has(s.id)), rest = d.shapes.filter(s => !ids.has(s.id))
+    const shapes = to === 'front' ? [...rest, ...chosen] : [...chosen, ...rest]
+    return shapes.every((s, i) => s === d.shapes[i]) ? d : { ...d, shapes }
+  })
+}
+
 export function nudge(dx: number, dy: number) {
   const ids = new Set(get().selection)
-  if (!get().doc.shapes.some(s => ids.has(s.id))) return
-  change(d => ({ ...d, shapes: d.shapes.map(s => ids.has(s.id) ? { ...s, x: s.x + dx, y: s.y + dy } : s) }))
+  const { doc } = get()
+  const lines = doc.connectors.filter(c => ids.has(c.id) && !(isAnchor(c.from) && isAnchor(c.to)))
+  const shapes = doc.shapes.filter(s => ids.has(s.id))
+  if (shapes.length || lines.length) dragItems(shapes, lines, dx, dy)
 }
 
 export function removeSelection() {
@@ -179,34 +211,48 @@ export function removeSelection() {
   if (!ids.size) return
   change(d => ({
     shapes: d.shapes.filter(s => !ids.has(s.id)),
-    connectors: d.connectors.filter(c => !ids.has(c.id) && !ids.has(c.from.shape) && !ids.has(c.to.shape)),
+    connectors: d.connectors.filter(c => !ids.has(c.id) && !ids.has(shapeOf(c.from) ?? '') && !ids.has(shapeOf(c.to) ?? '')),
   }))
   set({ selection: [] })
 }
 
 /* ---------- connectors ---------- */
 
-const makeConnector = (from: Anchor, to: Anchor): Connector =>
-  ({ id: uid(), from, to, heads: 'end', ...TEXT_DEFAULTS, fontSize: 14 })
+const makeConnector = (from: ConnectorEnd, to: ConnectorEnd): Connector =>
+  ({ id: uid(), from, to, heads: 'end', ...TEXT_DEFAULTS, ...LINE_STYLE, fontSize: 14 })
 
-export function connect(from: Anchor, to: Anchor) {
-  const c = makeConnector(from, to)
-  change(d => ({ ...d, connectors: [...d.connectors, c] }))
-  set({ mode: IDLE, selection: [c.id] })
+/** Finishes a pull at `end`, optionally adding the shape it leads to in the same undo step. */
+function finishPull({ fixed, edit }: Pull, end: ConnectorEnd, shape?: Shape) {
+  const { doc } = get()
+  const old = edit && doc.connectors.find(c => c.id === edit.id)
+  if (edit && !old) return idle()
+  if (old && edit && JSON.stringify(old[edit.end]) === JSON.stringify(end)) return set({ mode: IDLE, selection: [old.id] })
+  const c = old && edit ? { ...old, [edit.end]: end } : makeConnector(fixed, end)
+  change(d => ({
+    shapes: shape ? [...d.shapes, shape] : d.shapes,
+    connectors: old ? d.connectors.map(i => i === old ? c : i) : [...d.connectors, c],
+  }))
+  set({ mode: IDLE, selection: [shape?.id ?? c.id] })
 }
 
-/** Creates a shape where a loose connector was dropped, already connected. */
+export const connect = (from: ConnectorEnd, to: ConnectorEnd) => finishPull({ fixed: from }, to)
+
+/** Creates a shape where a connector was dropped, already connected. */
 export function connectToNew(kind: ShapeKind) {
   const { mode, doc } = get()
   if (mode.type !== 'picking') return
-  const source = doc.shapes.find(s => s.id === mode.from.shape)
-  if (!source) return idle()
-  const side = arrivalSide(route(endOf(source, mode.from.side), { p: mode.at }))
+  const pts = pointsBetween(mode.fixed, mode.at, finder(doc))
+  if (!pts) return idle()
+  const side = arrivalSide(pts)
   const p = port(kind, { x: 0, y: 0, ...DEFAULT_SIZE[kind] }, side)
   const s = makeShape(kind, { x: mode.at.x - p.x, y: mode.at.y - p.y })
-  const c = makeConnector(mode.from, { shape: s.id, side })
-  change(d => ({ shapes: [...d.shapes, s], connectors: [...d.connectors, c] }))
-  set({ mode: IDLE, selection: [s.id] })
+  finishPull(mode, { shape: s.id, side }, s)
+}
+
+/** Keeps the connector with a loose end where it was dropped. */
+export function leaveLoose() {
+  const { mode } = get()
+  if (mode.type === 'picking') finishPull(mode, mode.at)
 }
 
 const REACH = 34
@@ -242,30 +288,34 @@ export function hoverPort(p: Pt, current: Anchor | null): Anchor | null {
 }
 
 /** What a connector being drawn would attach to at this point. */
-export function connectTarget(p: Pt, from: Anchor): Anchor | null {
+export function connectTarget(p: Pt, from: ConnectorEnd): Anchor | null {
   const { doc, view: { z } } = get()
   const shapes = [...doc.shapes].reverse()
   const nearest = (s: Shape, sides: Side[]) =>
     sides.map(side => ({ side, d: dist(portCircle(s, side, z), p) })).reduce((a, b) => b.d < a.d ? b : a)
-  const own = shapes.find(s => s.id === from.shape)
-  if (own) {
+  const own = shapes.find(s => s.id === shapeOf(from))
+  if (own && isAnchor(from)) {
     const best = nearest(own, SIDES.filter(s => s !== from.side))
     if (best.d < 14 / z) return { shape: own.id, side: best.side }
   }
-  const others = shapes.filter(s => s.id !== from.shape)
+  const others = shapes.filter(s => s !== own)
   const s = others.find(s => contains(s, p)) ?? others.find(s => contains(s, p, REACH / z))
   return s ? { shape: s.id, side: nearest(s, SIDES).side } : null
 }
 
-/** A click or release while drawing a connector. */
+/** A click or release while pulling a connector. */
 export function dropConnector(p: Pt) {
-  const { mode, doc } = get()
+  const { mode, doc, view } = get()
   if (mode.type !== 'connecting') return
-  const target = connectTarget(p, mode.from)
-  const own = doc.shapes.find(s => s.id === mode.from.shape)
-  if (target) connect(mode.from, target)
-  else if (!own || contains(own, p, REACH / get().view.z)) idle()
-  else set({ mode: { type: 'picking', from: mode.from, at: p } })
+  const { fixed, edit } = mode
+  const target = connectTarget(p, fixed)
+  if (target) return finishPull(mode, target)
+  const own = doc.shapes.find(s => s.id === shapeOf(fixed))
+  if (own && contains(own, p, REACH / view.z)) return idle()
+  const old = edit && doc.connectors.find(c => c.id === edit.id)
+  // An end that is already loose just moves, without asking again.
+  if (old && edit && !isAnchor(old[edit.end])) return finishPull(mode, p)
+  set({ mode: { type: 'picking', fixed, edit, at: p } })
 }
 
 /* ---------- untangle ---------- */
@@ -357,6 +407,15 @@ export function patchText(ids: string[], patch: Partial<TextProps>) {
   }))
 }
 
+/** Changes the look of the selected shapes, connectors, or both. */
+export function restyle(shape: ((s: Shape) => Partial<Shape>) | null, line: ((c: Connector) => Partial<Connector>) | null) {
+  const ids = new Set(get().selection)
+  change(d => ({
+    shapes: shape ? d.shapes.map(s => ids.has(s.id) ? { ...s, ...shape(s) } : s) : d.shapes,
+    connectors: line ? d.connectors.map(c => ids.has(c.id) ? { ...c, ...line(c) } : c) : d.connectors,
+  }))
+}
+
 export function setHeads(ids: string[], heads: Heads) {
   change(d => ({ ...d, connectors: d.connectors.map(c => ids.includes(c.id) ? { ...c, heads } : c) }))
 }
@@ -377,30 +436,43 @@ function picked(): Doc {
   const ids = new Set(selection)
   return {
     shapes: doc.shapes.filter(s => ids.has(s.id)),
-    connectors: doc.connectors.filter(c => ids.has(c.from.shape) && ids.has(c.to.shape)),
+    // Connectors come along when nothing they are attached to is left behind.
+    connectors: doc.connectors.filter(c => {
+      const ends = [shapeOf(c.from), shapeOf(c.to)].filter(id => id !== null)
+      return ends.every(id => ids.has(id)) && (ends.length > 0 || ids.has(c.id))
+    }),
   }
 }
 
-function insert(part: Doc, offset: number) {
-  if (!part.shapes.length) return
+const isEmpty = (d: Doc) => !d.shapes.length && !d.connectors.length
+
+function insert(part: Doc, dx: number, dy: number) {
+  if (isEmpty(part)) return
   const ids = new Map(part.shapes.map(s => [s.id, uid()]))
-  const shapes = part.shapes.map(s => ({ ...s, id: ids.get(s.id)!, x: s.x + offset, y: s.y + offset }))
-  const connectors = part.connectors.map(c => ({
-    ...c, id: uid(),
-    from: { ...c.from, shape: ids.get(c.from.shape)! },
-    to: { ...c.to, shape: ids.get(c.to.shape)! },
-  }))
+  const shapes = part.shapes.map(s => ({ ...s, id: ids.get(s.id)!, x: s.x + dx, y: s.y + dy }))
+  const relink = (e: ConnectorEnd) => isAnchor(e) ? { ...e, shape: ids.get(e.shape)! } : e
+  const connectors = part.connectors.map(c => {
+    const moved = shiftLoose(c, dx, dy)
+    return { ...moved, id: uid(), from: relink(moved.from), to: relink(moved.to) }
+  })
   change(d => ({ shapes: [...d.shapes, ...shapes], connectors: [...d.connectors, ...connectors] }))
   set({ selection: [...shapes, ...connectors].map(i => i.id) })
 }
 
+export const canCopy = () => !isEmpty(picked())
+export const canPaste = () => !isEmpty(clipboard)
 export function copy() {
   const part = picked()
-  if (part.shapes.length) { clipboard = part; pastes = 0 }
+  if (!isEmpty(part)) { clipboard = part; pastes = 0 }
 }
-export function cut() { if (picked().shapes.length) { copy(); removeSelection() } }
-export function paste() { insert(clipboard, 24 * ++pastes) }
-export function duplicate() { insert(picked(), 24) }
+export function cut() { if (canCopy()) { copy(); removeSelection() } }
+/** Pastes next to the original, or centred on a point. */
+export function paste(at?: Pt) {
+  const b = at && scene(clipboard).bounds
+  if (at && b) insert(clipboard, at.x - b.x - b.w / 2, at.y - b.y - b.h / 2)
+  else { pastes++; insert(clipboard, 24 * pastes, 24 * pastes) }
+}
+export function duplicate() { insert(picked(), 24, 24) }
 
 /* ---------- view ---------- */
 
@@ -456,12 +528,15 @@ export function parseDoc(json: string | null): Doc | null {
     const raw = JSON.parse(json)
     const num = (...v: unknown[]) => v.every(Number.isFinite)
     const text = (t: TextProps) => typeof t.text === 'string' && num(t.fontSize) && ['left', 'center', 'right'].includes(t.align)
-    const shapes: Shape[] = raw.shapes.filter((s: Shape) =>
-      s && typeof s.id === 'string' && s.kind in DEFAULT_SIZE && num(s.x, s.y, s.w, s.h, s.baseH) && text(s))
+    // Diagrams saved before colours existed get the defaults.
+    const styled = <T extends object>(items: unknown[], defaults: T) => items.filter((i): i is object => !!i && typeof i === 'object').map(i => ({ ...defaults, ...i }))
+    const stroke = (i: Shape | Connector) => isHex(i.stroke) && ['solid', 'dashed', 'none'].includes(i.strokeStyle)
+    const shapes = (styled(raw.shapes, SHAPE_STYLE) as Shape[]).map(s => ({ ...s, baseW: s.baseW ?? s.w })).filter(s =>
+      stroke(s) && isHex(s.fill) && ['solid', 'transparent', 'none'].includes(s.fillMode) && typeof s.id === 'string' && s.kind in DEFAULT_SIZE && num(s.x, s.y, s.w, s.h, s.baseW, s.baseH) && text(s))
     const ids = new Set(shapes.map(s => s.id))
-    const anchor = (a: Anchor) => a && ids.has(a.shape) && SIDES.includes(a.side)
-    const connectors: Connector[] = raw.connectors.filter((c: Connector) =>
-      c && typeof c.id === 'string' && anchor(c.from) && anchor(c.to) && ['none', 'end', 'both'].includes(c.heads) && text(c))
+    const end = (e: ConnectorEnd) => e && (isAnchor(e) ? ids.has(e.shape) && SIDES.includes(e.side) : num(e.x, e.y))
+    const connectors = (styled(raw.connectors, LINE_STYLE) as Connector[]).filter(c =>
+      stroke(c) && typeof c.id === 'string' && end(c.from) && end(c.to) && ['none', 'end', 'both'].includes(c.heads) && text(c))
     return { shapes, connectors }
   } catch {
     return null
